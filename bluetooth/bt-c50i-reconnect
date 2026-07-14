@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# soundcore C50i を一度切断してから再接続する。
+# 未接続のときは connect のみ実行。
+set -u
+
+MAC="34:09:C9:EF:3B:7C"
+NAME="soundcore C50i"
+
+notify() {
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "C50i" -i audio-headset "$NAME" "$1"
+  fi
+  echo "$1"
+}
+
+is_connected() {
+  bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"
+}
+
+wait_until() {
+  local pred="$1" timeout="${2:-8}" i=0
+  while (( i < timeout*2 )); do
+    if eval "$pred"; then return 0; fi
+    sleep 0.5
+    ((i++))
+  done
+  return 1
+}
+
+# アダプタがOFFなら起こしておく
+bluetoothctl power on >/dev/null 2>&1 || true
+
+if is_connected; then
+  notify "切断中…"
+  bluetoothctl disconnect "$MAC" >/dev/null 2>&1 || true
+  wait_until '! is_connected' 6 || true
+  sleep 1
+fi
+
+notify "再接続中…"
+if bluetoothctl connect "$MAC" >/dev/null 2>&1 && wait_until 'is_connected' 12; then
+  notify "接続完了"
+  exit 0
+else
+  notify "接続失敗（電源・距離を確認）"
+  exit 1
+fi

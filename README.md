@@ -9,6 +9,7 @@ dotfiles/
   setup.sh                  # マスタインストールスクリプト
   lmstudio/
     models.md                # LM Studio モデル一覧（再DL用）
+    install.sh               # PATH設定 + モデル再DL案内
   comfyui/
     custom_nodes.txt         # カスタムノード一覧
     install.sh               # インストール手順
@@ -27,9 +28,15 @@ dotfiles/
     docker-compose.yml       # n8n
   whisper/
     launch.sh                # Whisper server 起動スクリプト
+    install.sh               # 依存パッケージインストール（whisper-streaming, faster-whisper）
   browser/
     chromium-hw              # Chromium ハードウェアデコード wrapper
     firefox-hw               # Firefox ハードウェアデコード wrapper
+  bluetooth/
+    bt-c50i-reconnect        # soundcore C50i の切断→再接続ワンショット
+    bt-c50i-tray             # yad --notification でトップバー常駐アイコン
+    bt-c50i-tray.service     # systemd --user ログイン時自動起動ユニット
+    install.sh               # yad インストール + 配置 + enable --now
 ```
 
 ## クイックスタート
@@ -50,7 +57,9 @@ chmod +x setup.sh
 ./setup.sh --docker    # n8n Docker
 ./setup.sh --searxng   # SearXNG
 ./setup.sh --comfyui   # ComfyUI カスタムノード
-./setup.sh --whisper   # Whisper サーバー
+./setup.sh --whisper   # Whisper サーバー（pip依存 + 起動スクリプト）
+./setup.sh --lmstudio  # LM Studio PATH設定
+./setup.sh --bluetooth # C50i 再接続トップバーアイコン(yad + systemd --user)
 ```
 
 ## 注意事項
@@ -70,6 +79,14 @@ NOTION_DATABASE_ID=...
 NOTION_DIGEST_DATABASE_ID=...
 GEMINI_API_KEY=...
 ```
+
+### Whisper 音声入力
+依存インストール後、`whisper-server` を起動してから VS Code の whisper-assistant 拡張を使う:
+```bash
+./setup.sh --whisper   # openai-whisper + flask インストール + スクリプト配置
+whisper-server         # サーバー起動（ポート 4444）
+```
+モデル `large-v3-turbo` は `~/.cache/whisper/` に保存される。
 
 ### LM Studio
 `lmstudio/models.md` に一覧あり。合計約 180 GB。  

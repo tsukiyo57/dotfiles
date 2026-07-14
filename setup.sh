@@ -6,7 +6,7 @@
 #   git clone https://github.com/tsukiyo57/dotfiles.git ~/dotfiles
 #   cd ~/dotfiles
 #   chmod +x setup.sh
-#   ./setup.sh [--all | --vscode | --keyboard | --browser | --docker | --comfyui]
+#   ./setup.sh [--all | --vscode | --keyboard | --browser | --docker | --searxng | --comfyui | --whisper | --lmstudio]
 # =============================================================================
 
 set -e
@@ -30,12 +30,11 @@ install_packages() {
     ibus ibus-mozc \
     xrdp \
     vainfo \
-    docker.io \
-    docker-compose-v2 \
     ffmpeg \
     python3-pip \
     curl wget git \
-    alsa-utils  # for arecord (whisper recording)
+    alsa-utils \  # for arecord (whisper recording)
+    sox           # required by whisper-assistant VS Code extension
   sudo usermod -aG docker "$USER"
   info "System packages installed."
   warn "Log out and back in for docker group to take effect."
@@ -134,13 +133,31 @@ install_comfyui() {
 # --------------------------------------------------------------------------
 install_whisper() {
   step "Whisper assistant"
+  bash "$DOTFILES_DIR/whisper/install.sh"
   WHISPER_DIR="$HOME/.local/bin"
   mkdir -p "$WHISPER_DIR"
   cp "$DOTFILES_DIR/whisper/launch.sh" "$WHISPER_DIR/whisper-server"
+  cp "$DOTFILES_DIR/whisper/server.py"  "$WHISPER_DIR/whisper-server.py"
   chmod +x "$WHISPER_DIR/whisper-server"
   info "Installed: whisper-server → $WHISPER_DIR/whisper-server"
   info "Run: whisper-server"
   info "VS Code extension will connect to http://localhost:4444"
+}
+
+# --------------------------------------------------------------------------
+# LM Studio
+# --------------------------------------------------------------------------
+install_lmstudio() {
+  step "LM Studio"
+  bash "$DOTFILES_DIR/lmstudio/install.sh"
+}
+
+# --------------------------------------------------------------------------
+# Bluetooth tray (soundcore C50i reconnect one-click)
+# --------------------------------------------------------------------------
+install_bluetooth() {
+  step "Bluetooth tray (C50i reconnect)"
+  bash "$DOTFILES_DIR/bluetooth/install.sh"
 }
 
 # --------------------------------------------------------------------------
@@ -156,6 +173,8 @@ case "${1:-}" in
     install_searxng
     install_comfyui
     install_whisper
+    install_lmstudio
+    install_bluetooth
     ;;
   --vscode)    install_vscode ;;
   --keyboard)  install_keyboard ;;
@@ -164,8 +183,10 @@ case "${1:-}" in
   --searxng)   install_searxng ;;
   --comfyui)   install_comfyui ;;
   --whisper)   install_whisper ;;
+  --lmstudio)  install_lmstudio ;;
+  --bluetooth) install_bluetooth ;;
   *)
-    echo "Usage: $0 [--all | --vscode | --keyboard | --browser | --docker | --searxng | --comfyui | --whisper]"
+    echo "Usage: $0 [--all | --vscode | --keyboard | --browser | --docker | --searxng | --comfyui | --whisper | --lmstudio | --bluetooth]"
     echo ""
     echo "  --all        Run all setup steps"
     echo "  --vscode     Install VS Code extensions and settings"
@@ -174,6 +195,8 @@ case "${1:-}" in
     echo "  --docker     Set up n8n docker-compose"
     echo "  --searxng    Set up SearXNG config"
     echo "  --comfyui    Install ComfyUI custom nodes"
-    echo "  --whisper    Install Whisper server launch script"
+    echo "  --whisper    Install Whisper server (pip deps + launch script)"
+    echo "  --lmstudio   Set up LM Studio PATH and show model download commands"
+    echo "  --bluetooth  Install soundcore C50i reconnect tray icon (yad + systemd --user)"
     ;;
 esac
