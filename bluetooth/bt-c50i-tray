@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# soundcore C50i 再接続用トレイアイコン(yad --notification 常駐)
+exec yad --notification \
+  --image=bluetooth-active-symbolic \
+  --text="soundcore C50i 再接続" \
+  --command="/home/ryusei/.local/bin/bt-c50i-reconnect" \
+  --no-middle \
+  --menu="再接続 (切断→再接続)!/home/ryusei/.local/bin/bt-c50i-reconnect!view-refresh-symbolic|終了!quit!application-exit-symbolic"
