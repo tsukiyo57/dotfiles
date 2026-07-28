@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Stream Deck + の左端ロータリーに GX10 の状態を出す。
+
+gx10d.py が書いている ~/.cache/gx10-monitor/status.json を読み、
+タッチストリップ 1 区画（200x100）ぶんの SVG を書き出す。
+
+  gx10-dial rotate %d    回した分だけ表示する指標を進める
+  gx10-dial refresh      いまの指標を読み直す
+
+OpenDeck 側の仕掛け:
+  - Encoder.0.0 の action.encoder.layout に全面レイアウトを当ててあるので、
+    state 画像の SVG がそのまま 1 区画になる。
+  - 「Show on key」を有効にしておくと、このスクリプトの標準出力が setTitle として
+    送られ、それが再描画のきっかけになる。**同じ文字列だと OpenDeck が早期 return して
+    再描画されない**ので、末尾に必ず変化する連番を付けて出力する。
+  - レイアウトに title 項目は無いので、この文字列は画面には出ない。
+
+つまり表示が更新されるのは回したときと押したときだけで、放っておいても勝手には変わらない。
+常時更新したいなら、setImage を投げられる本物のプラグインを書く必要がある。
+"""
+import json
+import os
+import sys
+import time
+
+STATUS = os.path.expanduser("~/.cache/gx10-monitor/status.json")
+OUT = os.path.expanduser("~/.config/opendeck/images/deck-icons/gx10-dial.svg")
+STATE_DIR = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+STATE = os.path.join(STATE_DIR, "gx10-dial.json")
+LOG = os.path.join(STATE_DIR, "gx10-dial.log")
+
+ACCENT = "#2ba8ff"  # 音量ダイヤルと同じ青。黒地でオレンジは目立ちすぎる
+WARN = "#e04b4b"
+LABEL = "#9aa0a6"
+SUB = "#6e7681"
+STALE_AFTER = 120  # これより古い status.json は STALE 表示にする
+
+# 24x24 のグリフ。透かしとして薄く重ねる
+GLYPHS = {
+    "chip": '<rect x="6" y="6" width="12" height="12" rx="1.5"/><rect x="10.5" y="10.5" width="3" height="3"/>'
+    '<path d="M9 3v3"/><path d="M15 3v3"/><path d="M9 18v3"/><path d="M15 18v3"/>'
+    '<path d="M3 9h3"/><path d="M3 15h3"/><path d="M18 9h3"/><path d="M18 15h3"/>',
+    "pulse": '<path d="M2 12h4l3-8 4 16 3-8h6"/>',
+    "thermo": '<path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>',
+    "bolt": '<path d="M13 2 L5 14 h6 l-1 8 8-12 h-6 Z"/>',
+    "ram": '<rect x="3" y="7" width="18" height="9" rx="1.5"/><path d="M7 16v4"/><path d="M12 16v4"/><path d="M17 16v4"/>',
+    "spark": '<path d="M12 2v8"/><path d="M12 14v8"/><path d="M2 12h8"/><path d="M14 12h8"/>'
+    '<path d="M5.5 5.5l5 5"/><path d="M13.5 13.5l5 5"/><path d="M18.5 5.5l-5 5"/><path d="M10.5 13.5l-5 5"/>',
+}
+
+
+def esc(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def pct_of(value, lo, hi):
+    if value is None:
+        return 0
+    return max(0, min(100, round((value - lo) / (hi - lo) * 100)))
+
+
+def fmt_eta(sec):
+    if not sec or sec <= 0:
+        return ""
+    m = int(sec // 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def pages(st):
+    """(ラベル, 値, 単位, バー%, グリフ, 補助, 警告) を並べる。順序が回す順になる"""
+    gpu = st.get("gpu") or {}
+    mem = st.get("mem") or {}
+    cl = st.get("claude") or {}
+
+    cpu = st.get("cpu")
+    util = gpu.get("util")
+    temp = gpu.get("temp")
+    power = gpu.get("power")
+    mpct = mem.get("pct")
+    cpct = cl.get("pct") if cl.get("available") else None
+
+    out = [
+        ("CPU", cpu, "%", pct_of(cpu, 0, 100), "chip", "", (cpu or 0) >= 90),
+        ("GPU LOAD", util, "%", pct_of(util, 0, 100), "pulse", "", False),
+        ("GPU TEMP", temp, "°C", pct_of(temp, 30, 90), "thermo", "", (temp or 0) >= 75),
+        ("POWER", power, "W", pct_of(power, 0, 100), "bolt", "", False),
+        (
+            "MEMORY",
+            mpct,
+            "%",
+            pct_of(mpct, 0, 100),
+            "ram",
+            f"{mem.get('used_gib', 0):.0f}/{mem.get('total_gib', 0):.0f}G" if mem else "",
+            (mpct or 0) >= 90,
+        ),
+        (
+            "CLAUDE 5H",
+            cpct,
+            "%",
+            pct_of(cpct, 0, 100),
+            "spark",
+            fmt_eta(cl.get("reset_eta_sec")) if cpct is not None else "—",
+            (cpct or 0) >= 85,
+        ),
+    ]
+    return [
+        (lab, (round(v) if isinstance(v, (int, float)) else None), unit, bar, g, sub, warn)
+        for lab, v, unit, bar, g, sub, warn in out
+    ]
+
+
+def render(label, value, unit, bar, glyph, sub, warn, age=""):
+    accent = WARN if warn else ACCENT
+    fill_w = round(bar / 100 * 172)
+
+    if value is None:
+        value_block = f'<text x="14" y="72" font-family="sans-serif" font-size="38" font-weight="700" fill="{SUB}">N/A</text>'
+    else:
+        value_block = (
+            f'<text x="14" y="72" font-family="sans-serif" font-size="38" font-weight="700" fill="#ffffff">{value}'
+            f'<tspan font-size="18" font-weight="600" fill="#8a9095" dx="3">{esc(unit)}</tspan></text>'
+        )
+
+    # 右上に元データの古さを出す。押しても数値が動かないページでもここが変わるので、
+    # 読み直したことが目で分かる（同時に gx10d が生きているかも分かる）
+    age_block = (
+        f'<text x="186" y="26" text-anchor="end" font-family="sans-serif" font-size="12" font-weight="600" fill="{SUB}">{esc(age)}</text>'
+        if age
+        else ""
+    )
+    sub_block = (
+        f'<text x="{162 if age else 186}" y="26" text-anchor="end" font-family="sans-serif" font-size="13" font-weight="600" fill="{SUB}">{esc(sub)}</text>'
+        if sub
+        else ""
+    )
+
+    # 長いラベル（CLAUDE 5H）は補助表示とぶつかるので少し詰める
+    lab_size, lab_track = (17, 1.2) if len(label) <= 8 else (15, 0.6)
+
+    g = GLYPHS.get(glyph, "")
+    # bolt だけ塗り、他は線。透かしなので薄く出す
+    if glyph == "bolt":
+        icon = f'<g transform="translate(142,34) scale(1.9)" fill="#ffffff" fill-opacity="0.24" stroke="none">{g}</g>'
+    else:
+        icon = (
+            f'<g transform="translate(142,34) scale(1.9)" fill="none" stroke="#ffffff"'
+            f' stroke-opacity="0.30" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">{g}</g>'
+        )
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+<rect width="200" height="100" fill="#000"/>
+{icon}
+<text x="14" y="26" font-family="sans-serif" font-size="{lab_size}" font-weight="600" letter-spacing="{lab_track}" fill="{LABEL}">{esc(label)}</text>
+{sub_block}
+{age_block}
+{value_block}
+<rect x="14" y="84" width="172" height="7" rx="3.5" fill="#2a2d30"/>
+{f'<rect x="14" y="84" width="{fill_w}" height="7" rx="3.5" fill="{accent}"/>' if fill_w > 0 else ''}
+</svg>
+"""
+
+
+def log(line):
+    """回した/押した記録を残す。反応が無いときの切り分け用"""
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG) as f:
+            lines = f.readlines()[-199:]
+    except OSError:
+        lines = []
+    lines.append(f"{time.strftime('%F %T')} {line}\n")
+    try:
+        with open(LOG, "w") as f:
+            f.writelines(lines)
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+            return int(s.get("index", 0)), int(s.get("seq", 0))
+    except (OSError, ValueError):
+        return 0, 0
+
+
+def save_state(index, seq):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump({"index": index, "seq": seq}, f)
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "refresh"
+    try:
+        ticks = int(argv[2]) if len(argv) > 2 else 0
+    except ValueError:
+        ticks = 0
+
+    try:
+        with open(STATUS) as f:
+            st = json.load(f)
+        stale = (time.time() - st.get("ts", 0)) > STALE_AFTER
+    except (OSError, ValueError):
+        st, stale = {}, True
+
+    ps = pages(st)
+    index, seq = load_state()
+    if verb == "rotate":
+        index = (index + ticks) % len(ps)
+    seq = (seq + 1) % 1000
+    save_state(index, seq)
+
+    label, value, unit, bar, glyph, sub, warn = ps[index]
+    if stale:
+        sub = "STALE"
+        warn = True
+
+    age_sec = int(max(0, time.time() - st.get("ts", 0))) if st else None
+    age = "" if age_sec is None else (f"{age_sec}s" if age_sec < 90 else f"{age_sec // 60}m")
+
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w") as f:
+        f.write(render(label, value, unit, bar, glyph, sub, warn, age))
+
+    log(f"{verb} ticks={ticks} -> {label}")
+
+    # この文字列は setTitle として送られる。再描画のきっかけにするため必ず変化させる
+    print(f"{label} {value if value is not None else '-'}{unit} #{seq}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

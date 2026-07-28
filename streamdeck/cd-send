@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Stream Deck (OpenDeck) から Claude Desktop を操作する。
+#
+# Claude Desktop には外部から叩ける API もポートも無く、配下の claude は
+# stream-json のパイプ駆動で tty も持たない。残る手段はキー注入だけなので、
+# XTEST で撃つ。ただし素で撃つと IME(mozc) を通って化けるため、
+# 送出の前後で ibus のエンジンを素の配列に落として戻す。
+#
+#   cd-send approve
+#   cd-send scroll 3
+#
+# 送り先はフォーカスのあるウィンドウ。Claude Desktop を前面にして押すこと。
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+XK="$HERE/xkeys.py"
+# US 配列に落とす。JP 配列だと backtick が Shift 側にあり Ctrl+` を作れない
+PLAIN="${CD_PLAIN_ENGINE:-xkb:us::eng}"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/cd-send.log"
+
+log() {
+	mkdir -p "$(dirname "$LOG")"
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"
+}
+
+# IME を素の配列に落とす。戻す先は呼び出し時点のエンジン
+ime_off() {
+	PREV="$(ibus engine 2>/dev/null)" || PREV=""
+	if [ -n "$PREV" ] && [ "$PREV" != "$PLAIN" ]; then
+		ibus engine "$PLAIN" 2>/dev/null
+		# 切替がレンダラーに伝わるまでのわずかな猶予
+		sleep 0.12
+	fi
+}
+
+ime_restore() {
+	if [ -n "${PREV:-}" ] && [ "$PREV" != "$PLAIN" ]; then
+		ibus engine "$PREV" 2>/dev/null
+	fi
+}
+
+key() { python3 "$XK" key "$@"; }
+txt() { python3 "$XK" text "$1"; }
+
+# スラッシュコマンドを打って実行する。
+# 打ち込むと補完メニューが出るので、1回目の Enter で候補を確定し、2回目で送信する。
+# メニューが出ていなければ 1回目で送信され、2回目は空入力なので何も起きない。
+cmd() {
+	txt "$1"
+	sleep 0.3
+	key Return
+	sleep 0.3
+	key Return
+}
+
+# 符号つきティック数を向きと回数に展開する
+spin() {
+	# 同じ local 文の中で $cw を参照すると展開が代入より先に起きるので分ける
+	local cw="$1" ccw="$2" n="${3:-1}"
+	local k="$cw"
+	if [ "$n" -lt 0 ]; then
+		k="$ccw"
+		n=$((-n))
+	fi
+	[ "$n" -gt 0 ] && key "$k:$n"
+}
+
+verb="${1:-}"
+n="${2:-1}"
+
+# 送り先の確認。キーはフォーカスのある窓に飛ぶので、Claude Desktop 以外が前面のときに
+# 撃つと無関係なアプリに文字列と Enter が入る（実際に別セッションを圧縮する事故を起こした）。
+# CD_NO_FOCUS_CHECK=1 で無効化できる。
+if [ "${CD_NO_FOCUS_CHECK:-0}" != "1" ]; then
+	FOCUS="$(python3 "$XK" focusclass 2>/dev/null)"
+	case "$FOCUS" in
+	*[Cc]laude*) ;;
+	*)
+		log "$verb: 送り先が Claude Desktop でない($FOCUS)ので送らなかった"
+		exit 1
+		;;
+	esac
+fi
+
+ime_off
+trap ime_restore EXIT
+
+case "$verb" in
+# --- 承認まわり ---
+approve) key Return ;;              # 既定ボタンを確定
+approve-all) key Tab Return ;;      # 次の選択肢へ送ってから確定
+deny) key Escape ;;                 # 却下 / 実行中なら中断
+
+# --- 作業系。スラッシュコマンドはコンポーザーに打ち込む ---
+mode) key shift+Tab ;;
+compact) cmd '/compact' ;;
+clear) cmd '/clear' ;;
+model) cmd '/model' ;;
+fast) cmd '/fast' ;;
+remote) cmd '/remote-control' ;;
+
+# --- Claude Desktop の内蔵ペイン（トップバーのアイコンと同じ） ---
+terminal) key ctrl+grave ;;
+browser) key ctrl+shift+b ;;
+
+# --- 汎用 ---
+enter) key Return ;;
+tab) key Tab ;;
+escape) key Escape ;;
+
+# --- 回転（符号つきティック） ---
+select) spin Down Up "$n" ;;
+scroll) spin Next Prior "$n" ;;
+effort) spin Right Left "$n" ;;
+focus) spin Tab shift+Tab "$n" ;;
+
+# --- 素の送出（動作確認と割り当て変更用） ---
+raw-key)
+	shift
+	key "$@"
+	;;
+raw-text)
+	shift
+	txt "$*"
+	;;
+
+*)
+	ime_restore
+	echo "usage: cd-send {approve|approve-all|deny|mode|compact|clear|model|enter|tab|escape} | {select|scroll|effort|recall} <ticks> | raw-key <keys...> | raw-text <text>" >&2
+	exit 2
+	;;
+esac
+
+log "$verb $n (ime ${PREV:-?} -> $PLAIN -> restore)"
