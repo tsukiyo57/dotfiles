@@ -1,0 +1,13 @@
+[Unit]
+Description=Bluetooth A2DP transport watchdog (auto-reconnect on failure)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bt-a2dp-watchdog
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
