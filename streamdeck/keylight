@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Elgato Key Light Neo を USB(hidraw) 経由で操作する。
+
+Key Light Neo は Wi-Fi 版と同じ HTTP API を 512 バイト固定の HID レポートに
+包んでやりとりする。**Wi-Fi 設定をしていなくても USB だけで制御できる。**
+
+  フレーム: 0x02, idx, total, 0x03, len(2byte LE), payload(<=505), 0x03, 0埋め
+  アプリ層: "GET <path>" / "PUT <path> <json>"
+
+プロトコルの出典:
+  https://zameermanji.com/blog/2026/3/4/elgato-key-light-neo-usb-protocol/
+
+hidapi は使わず hidraw を直接開く。hidapi 版は先頭に 0x00(レポート番号)を足すが、
+hidraw に直接書く場合は不要で、フレームをそのまま渡す。
+
+  keylight status
+  keylight on | off | toggle
+  keylight brightness <0-100>       先頭に +/- を付けると相対
+  keylight temperature <143-344>    ミレッド。小さいほど白い
+
+**最大輝度は給電で決まる**（Elgato 公式仕様）。上限を超える値はデバイスが
+"Invalid parameters" で拒否するので、このスクリプトは上限まで下げて設定する。
+
+  USB-A(4.5W) = 400lm = 40% / USB-C(7.5W) = 700lm = 70% / 3A電源 = 1000lm = 100%
+
+Stream Deck + の USB ドック経由だと USB-A 相当（上限 40）。もっと明るくしたい
+なら給電を変える。
+
+hidraw を開く権限が要る（/etc/udev/rules.d/72-elgato-keylight.rules）。
+"""
+
+import fcntl
+import json
+import os
+import select
+import sys
+import time
+
+HID_NAME = "Elgato Elgato Key Light Neo"
+
+# タッチストリップ 1 区画（200x100）に出す SVG の書き出し先。
+# OpenDeck 側は starterpack の layouts/full.json（画像を全面に描くだけ）を当てる。
+# 標準レイアウト($X1 等)は value/indicator 欄をプラグインが埋める前提なので、
+# Run Command から使うと欄が埋まらず表示が崩れる。
+STATE_DIR = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+DIAL_SVG = os.path.expanduser("~/.config/opendeck/images/deck-icons/keylight-dial.svg")
+SEQ_FILE = os.path.join(STATE_DIR, "keylight-dial.json")
+LOCK_FILE = os.path.join(STATE_DIR, "keylight.lock")
+
+# 色は gx10-dial・音量ダイヤルと揃える。黒地に暖色は目立ちすぎるので使わない
+ACCENT = "#2ba8ff"  # 点灯中
+IDLE = "#6e7681"  # 消灯中
+LABEL = "#9aa0a6"
+FRAME_SIZE = 512
+CHUNK_SIZE = 505  # フレーム 512 からヘッダ 6 と終端 1 を引いた分
+TIMEOUT = 1.0
+WRITE_SETTLE = 0.06  # 応答を待たずに書いたあと空ける時間
+
+# Elgato の色温度はミレッド。API が受け付ける範囲
+TEMP_MIN, TEMP_MAX = 143, 344
+
+# 最大輝度は給電で決まる。上から順に試して通ったところを使う
+POWER_CAPS = (100, 70, 40)
+
+# 点灯時に入れる色温度。ミレッドは小さいほど色温度が高いので、
+# TEMP_MIN(143) = 7000K = いちばん白い側
+DEFAULT_TEMP = TEMP_MIN
+
+# ロータリー 1 ティックあたりの明るさ変化
+STEP = 5
+
+
+def find_device():
+    """HID_NAME で hidraw を引く。番号は再起動や抜き差しで変わるので固定しない"""
+    base = "/sys/class/hidraw"
+    for entry in sorted(os.listdir(base)):
+        try:
+            with open(f"{base}/{entry}/device/uevent") as f:
+                if f"HID_NAME={HID_NAME}" in f.read():
+                    return f"/dev/{entry}"
+        except OSError:
+            continue
+    return None
+
+
+def build_frames(payload: bytes) -> list[bytes]:
+    chunks = [payload[i : i + CHUNK_SIZE] for i in range(0, len(payload), CHUNK_SIZE)] or [b""]
+    total = len(chunks)
+    return [
+        (bytes([0x02, idx, total, 0x03]) + len(chunk).to_bytes(2, "little") + chunk + b"\x03").ljust(FRAME_SIZE, b"\x00")
+        for idx, chunk in enumerate(chunks)
+    ]
+
+
+def request(payload: bytes, want_reply: bool = True) -> bytes:
+    """want_reply=False なら書くだけで応答を待たない。
+
+    ロータリーは 1 ティックごとにプロセスが起動するので、応答待ちを挟むと
+    処理が重なる。hidraw は排他制御が無く、重なると別プロセスの応答を
+    読んでしまうため、速さが要る経路では待たない。
+    """
+    path = find_device()
+    if not path:
+        sys.exit(f"{HID_NAME} が見つからない（USB 接続を確認）")
+
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    except PermissionError:
+        sys.exit(
+            f"{path} を開けない。udev ルールが要る:\n"
+            '  KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0fd9", '
+            'ATTRS{idProduct}=="00a0", MODE="0660", TAG+="uaccess"'
+        )
+
+    try:
+        for frame in build_frames(payload):
+            os.write(fd, frame)
+        if not want_reply:
+            # 応答を待たない代わりに、デバイスが 1 フレーム処理しきる分だけ空ける。
+            # 連投すると取りこぼして書いた値が入らない（実測: 17ms 間隔で欠落）
+            time.sleep(WRITE_SETTLE)
+            return b""
+
+        chunks: dict[int, bytes] = {}
+        total = 0
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            if not select.select([fd], [], [], remain)[0]:
+                break
+            raw = os.read(fd, FRAME_SIZE)
+            if len(raw) < 6 or raw[0] != 0x02:
+                continue
+            idx = raw[1]
+            total = total or raw[2]
+            n = int.from_bytes(raw[4:6], "little")
+            chunks.setdefault(idx, bytes(raw[6 : 6 + n]))
+            if total and len(chunks) >= total:
+                break
+        return b"".join(chunks[i] for i in sorted(chunks))
+    finally:
+        os.close(fd)
+
+
+def get_state() -> dict:
+    rx = request(b"GET /elgato/lights")
+    if not rx:
+        sys.exit("応答がない（デバイスは見えているが返事をしない）")
+    return json.loads(rx)
+
+
+def first_light(state: dict) -> dict:
+    lights = state.get("lights") or []
+    if not lights:
+        sys.exit(f"lights が空: {state}")
+    return lights[0]
+
+
+def put_lights(nowait: bool = False, **fields) -> bool:
+    """成功したら True。上限超過などデバイスが拒否したら False。
+
+    **応答が空のときも False にする。** 連続で叩くと応答を取りこぼすことがあり、
+    空を成功とみなすと上限への丸めが効かず、入っていない値を表示してしまう。
+
+    nowait=True なら書くだけで判定しない（常に True を返す）。上限を事前に
+    クランプできる経路でだけ使うこと。
+    """
+    body = json.dumps({"lights": [fields]}, separators=(",", ":"))
+    rx = request(f"PUT /elgato/lights {body}".encode(), want_reply=not nowait)
+    if nowait:
+        return True
+    if not rx:
+        return False
+    return b"errors" not in rx
+
+
+def set_brightness(want: int) -> int:
+    """給電の上限に収まるところまで下げて設定し、実際に入った値を返す。
+
+    Key Light Neo の最大輝度は給電で決まる（Elgato 公式仕様）。
+      USB-A(4.5W)=400lm=40% / USB-C(7.5W)=700lm=70% / 3A電源=1000lm=100%
+    上限を超える値は "Invalid parameters" で拒否されるので、順に下げて試す。
+    """
+    for cap in POWER_CAPS:
+        value = min(want, cap)
+        if put_lights(on=1, brightness=value):
+            if value < want:
+                # 丸めが起きた = この cap が実際の上限。表示のストレッチに使う
+                save_dial_state(cap=cap)
+                print(f"給電の上限により {want} ではなく {value} にした（USB-A=40 / USB-C=70 / 3A電源=100）", file=sys.stderr)
+            return value
+    sys.exit("明るさを設定できなかった")
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def acquire_lock():
+    """同時実行を直列化する。
+
+    ロータリーはティックごとにプロセスが起動するので、放っておくと状態ファイルと
+    SVG の書き込みが競合する。戻り値は呼び出し側で持っておく（閉じると解放される）。
+    """
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        f = open(LOCK_FILE, "w")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+    except OSError:
+        return None
+
+
+def load_dial_state() -> dict:
+    try:
+        with open(SEQ_FILE) as f:
+            st = json.load(f)
+            return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_dial_state(**fields) -> None:
+    st = load_dial_state()
+    st.update(fields)
+    try:
+        os.makedirs(os.path.dirname(SEQ_FILE), exist_ok=True)
+        with open(SEQ_FILE, "w") as f:
+            json.dump(st, f)
+    except OSError:
+        pass
+
+
+def bump_seq() -> int:
+    """再描画のきっかけに使う連番。
+
+    OpenDeck は setTitle が前回と同じ文字列だと早期 return して描き直さない。
+    full.json に title 欄は無いのでこの文字列自体は画面に出ないが、
+    毎回変えないとロータリーを回しても絵が更新されない。
+    """
+    seq = (int(load_dial_state().get("seq", 0) or 0) + 1) % 1000
+    save_dial_state(seq=seq)
+    return seq
+
+
+def get_cap() -> int:
+    """給電で決まる明るさの上限。実測できていなければ 100 とみなす"""
+    cap = load_dial_state().get("cap")
+    return cap if cap in POWER_CAPS else 100
+
+
+def to_display(real: int) -> int:
+    """デバイスの実値(0-cap)を表示用の 0-100% に伸ばす"""
+    cap = get_cap()
+    return round(clamp(real, 0, cap) / cap * 100) if cap else 0
+
+
+def to_real(pct: int) -> int:
+    """表示用の 0-100% をデバイスの実値(0-cap)に戻す"""
+    return round(clamp(pct, 0, 100) / 100 * get_cap())
+
+
+def render(on: bool, brightness: int) -> str:
+    accent = ACCENT if on else IDLE
+    fill_w = round(clamp(brightness, 0, 100) / 100 * 172) if on else 0
+
+    if on:
+        value_block = (
+            f'<text x="14" y="72" font-family="sans-serif" font-size="38" font-weight="700" fill="#ffffff">{brightness}'
+            f'<tspan font-size="18" font-weight="600" fill="#8a9095" dx="3">%</tspan></text>'
+        )
+    else:
+        value_block = f'<text x="14" y="72" font-family="sans-serif" font-size="34" font-weight="700" fill="{IDLE}">OFF</text>'
+
+    # 電球の透かし。24x24 グリッドで描いて拡大する
+    bulb = (
+        '<path d="M9 21h6"/>'
+        '<path d="M10 18h4"/>'
+        '<path d="M12 2a6.5 6.5 0 0 0-3.7 11.8c.7.5 1.2 1.3 1.4 2.2h4.6c.2-.9.7-1.7 1.4-2.2A6.5 6.5 0 0 0 12 2z"/>'
+    )
+    # アイコンは gx10-dial・音量ダイヤルと同じ白の薄い透かし。
+    # 状態はバーと数値で示すので、ここでは色を変えない
+    icon = (
+        '<g transform="translate(142,32) scale(1.9)" fill="none" stroke="#ffffff"'
+        ' stroke-opacity="0.30" stroke-width="2.2"'
+        ' stroke-linecap="round" stroke-linejoin="round">'
+        f"{bulb}</g>"
+    )
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+<rect width="200" height="100" fill="#000"/>
+{icon}
+<text x="14" y="26" font-family="sans-serif" font-size="17" font-weight="600" letter-spacing="1.2" fill="{LABEL}">KEY LIGHT</text>
+{value_block}
+<rect x="14" y="84" width="172" height="7" rx="3.5" fill="#2a2d30"/>
+{f'<rect x="14" y="84" width="{fill_w}" height="7" rx="3.5" fill="{accent}"/>' if fill_w > 0 else ""}
+</svg>
+"""
+
+
+def update_display(on: bool, brightness: int) -> None:
+    """SVG を書き出し、再描画のきっかけになる文字列を標準出力に出す"""
+    try:
+        os.makedirs(os.path.dirname(DIAL_SVG), exist_ok=True)
+        with open(DIAL_SVG, "w") as f:
+            f.write(render(on, brightness))
+    except OSError as e:
+        print(f"SVG を書けない: {e}", file=sys.stderr)
+    print(f"#{bump_seq()}")
+
+
+def relative(arg: str, current: int) -> int:
+    """先頭が +/- なら現在値からの相対、それ以外は絶対値"""
+    if arg[:1] in "+-":
+        return current + int(arg)
+    return int(arg)
+
+
+def main() -> None:
+    verb = sys.argv[1] if len(sys.argv) > 1 else ""
+    arg = sys.argv[2] if len(sys.argv) > 2 else ""
+
+    # プロセス終了まで持つ。ロータリーの連打で処理が重なるのを防ぐ
+    _lock = acquire_lock()  # noqa: F841
+
+    if verb == "status":
+        light = first_light(get_state())
+        real = light.get("brightness", 0)
+        # 読み直したのでキャッシュも合わせる
+        save_dial_state(pct=to_display(real), on=bool(light.get("on")))
+        print(
+            f"on={light.get('on')} brightness={to_display(real)}%"
+            f" (実値 {real}/{get_cap()}) temperature={light.get('temperature')}"
+        )
+
+    elif verb == "on":
+        put_lights(on=1, temperature=DEFAULT_TEMP)
+        save_dial_state(on=True)
+
+    elif verb == "off":
+        put_lights(on=0)
+        save_dial_state(on=False)
+
+    elif verb == "toggle":
+        # Stream Deck の押し込み用。表示も更新する
+        light = first_light(get_state())
+        pct = to_display(light.get("brightness", 0))
+        if light.get("on"):
+            put_lights(on=0)
+            save_dial_state(pct=pct, on=False)
+            update_display(False, pct)
+        else:
+            put_lights(on=1, temperature=DEFAULT_TEMP)
+            save_dial_state(pct=pct, on=True)
+            update_display(True, pct)
+
+    elif verb == "rotate":
+        # Stream Deck のロータリー用。符号つきティック数を受ける。
+        # 操作も表示も 0-100% で扱い、デバイスへ渡すときだけ実値に落とす。
+        #
+        # 速さを優先して GET も応答待ちもしない。現在値は前回書いた値を状態ファイル
+        # から取り、上限は検出済みの cap で事前にクランプするので拒否されない。
+        # デバイスと食い違ったら status / toggle / brightness が読み直して直す。
+        n = int(arg or 0)
+        st = load_dial_state()
+        cur_pct = st.get("pct")
+        if cur_pct is None:
+            light = first_light(get_state())
+            cur_pct = to_display(light.get("brightness", 0))
+            st_on = bool(light.get("on"))
+        else:
+            st_on = bool(st.get("on", True))
+
+        if n:
+            want_pct = clamp(cur_pct + n * STEP, 0, 100)
+            put_lights(on=1, brightness=to_real(want_pct), nowait=True)
+            save_dial_state(pct=want_pct, on=True)
+            update_display(True, want_pct)
+        else:
+            update_display(st_on, cur_pct)
+
+    elif verb == "brightness":
+        if not arg:
+            sys.exit("brightness には値が要る")
+        # 引数も出力も表示用の 0-100%。デバイスへ渡すときだけ実値に落とす
+        light = first_light(get_state())
+        want_pct = clamp(relative(arg, to_display(light.get("brightness", 0))), 0, 100)
+        # 明るさを動かすなら点いていてほしい
+        actual_pct = to_display(set_brightness(to_real(want_pct)))
+        save_dial_state(pct=actual_pct, on=True)
+        print(actual_pct)
+
+    elif verb == "temperature":
+        if not arg:
+            sys.exit("temperature には値が要る")
+        light = first_light(get_state())
+        value = clamp(relative(arg, light.get("temperature", TEMP_MIN)), TEMP_MIN, TEMP_MAX)
+        if not put_lights(on=1, temperature=value):
+            sys.exit(f"色温度 {value} が拒否された")
+        print(value)
+
+    else:
+        sys.exit("usage: keylight {status|on|off|toggle|rotate <ticks>|brightness <0-100>|temperature <143-344>}")
+
+
+if __name__ == "__main__":
+    main()
