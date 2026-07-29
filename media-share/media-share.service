@@ -1,0 +1,11 @@
+[Unit]
+Description=media-share: 生成物を Tailscale 経由で HTTP 配信 (port 8795)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/media-share
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
