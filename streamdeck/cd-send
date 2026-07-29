@@ -19,24 +19,64 @@ XK="$HERE/xkeys.py"
 PLAIN="${CD_PLAIN_ENGINE:-xkb:us::eng}"
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/cd-send.log"
 
+# IME 切替の確認。POLL 間隔で TRIES 回まで読み直し、替わったら SETTLE だけ待つ
+IME_POLL="${CD_IME_POLL:-0.03}"
+IME_TRIES="${CD_IME_TRIES:-15}"
+IME_SETTLE="${CD_IME_SETTLE:-0.08}"
+# 送出後、mozc に戻すまでの猶予。フォーカス移動が挟まる分を吸収する
+IME_HOLD="${CD_IME_HOLD:-0.4}"
+
 log() {
 	mkdir -p "$(dirname "$LOG")"
 	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"
 }
 
-# IME を素の配列に落とす。戻す先は呼び出し時点のエンジン
+# IME を素の配列に落とす。戻す先は呼び出し時点のエンジン。
+#
+# ibus engine は切替を要求するだけで、反映は非同期。固定の待ちを置くだけだと
+# 間に合わないことがあり、その場合キーが mozc のローマ字かな変換を通って
+# 日本語に化ける。読み直して切り替わったことを確かめてから戻る。
+# 落とせなかったときは 1 を返し、呼び出し側が送出を中止する。
 ime_off() {
 	PREV="$(ibus engine 2>/dev/null)" || PREV=""
-	if [ -n "$PREV" ] && [ "$PREV" != "$PLAIN" ]; then
-		ibus engine "$PLAIN" 2>/dev/null
-		# 切替がレンダラーに伝わるまでのわずかな猶予
-		sleep 0.12
-	fi
+	[ -z "$PREV" ] && return 0
+	[ "$PREV" = "$PLAIN" ] && return 0
+
+	ibus engine "$PLAIN" 2>/dev/null
+	local i
+	for i in $(seq 1 "$IME_TRIES"); do
+		sleep "$IME_POLL"
+		if [ "$(ibus engine 2>/dev/null)" = "$PLAIN" ]; then
+			# エンジンは替わった。アプリ側の入力コンテキストが追随する猶予を置く
+			sleep "$IME_SETTLE"
+			return 0
+		fi
+	done
+
+	log "IME を $PLAIN に落とせなかった（現在 $(ibus engine 2>/dev/null)）"
+	return 1
 }
 
+# 送ったキーがアプリで処理し終わる前に mozc へ戻すと、遅れて処理された分が
+# ローマ字かな変換を通って化ける。テキスト入力欄にフォーカスが無いときは
+# Claude Desktop 側にフォーカスを移す処理が挟まる分だけ遅れるので、そこで表面化する。
+# 戻す前に猶予を置く。
 ime_restore() {
 	if [ -n "${PREV:-}" ] && [ "$PREV" != "$PLAIN" ]; then
+		sleep "$IME_HOLD"
 		ibus engine "$PREV" 2>/dev/null
+
+		# エンジンを戻しても配列は us のまま残る。実行前の値を控える方式だと、
+		# 一度 us が残った状態で次を実行したとき us が「元の値」になって直らないので、
+		# GNOME の入力ソースにある xkb エントリを物理配列の正として引く
+		local want now
+		want="$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null |
+			grep -o "('xkb', '[^']*')" | head -1 | sed "s/.*'\([^']*\)')/\1/")"
+		now="$(setxkbmap -query 2>/dev/null | awk '/^layout:/{print $2}')"
+		if [ -n "$want" ] && [ "$now" != "$want" ]; then
+			setxkbmap -layout "$want" 2>/dev/null
+			log "XKB 配列を $now から $want に戻した"
+		fi
 	fi
 }
 
@@ -83,8 +123,24 @@ if [ "${CD_NO_FOCUS_CHECK:-0}" != "1" ]; then
 	esac
 fi
 
-ime_off
-trap ime_restore EXIT
+# IME を落とす必要があるのは、文字を打つ経路と grave を使う経路だけ。
+# Return / Escape / Tab / 修飾つきショートカットは IME を素通りするので、
+# 切り替えないぶん副作用（XKB 配列と mozc の入力モードのリセット）を避けられる。
+case "$verb" in
+compact | clear | model | fast | remote | raw-text) needs_plain=1 ;;
+terminal) needs_plain=1 ;; # Ctrl+` は JP 配列だと作れない
+raw-key) needs_plain=1 ;;  # 内容が不明なので安全側に倒す
+*) needs_plain=0 ;;
+esac
+
+if [ "$needs_plain" = 1 ]; then
+	# 落とせなかったら送らない。化けた文字列と Enter が入る方が実害が大きい
+	if ! ime_off; then
+		log "$verb: IME を落とせなかったので送らなかった"
+		exit 1
+	fi
+	trap ime_restore EXIT
+fi
 
 case "$verb" in
 # --- 承認まわり ---
