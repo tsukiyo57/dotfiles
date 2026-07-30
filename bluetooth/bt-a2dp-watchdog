@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# A2DP が壊れたら自動で繋ぎ直す。
+#
+# 前提となる不具合: BlueZ 5.72 に org.bluez.MediaTransport1.Release が無く、
+#   WirePlumber 0.4.17 がそれを呼ぶ。音楽の再生中に接続すると A2DP
+#   トランスポートが壊れたまま復帰しない。手動の再接続だけが確実に効く。
+#
+# 撃つタイミング: 異常を見たら「壊れた接続が確立しきる」のを待ち、bluetoothd の
+#       /org/bluez/hci0/dev_XX.../sep1/fdN: fd(NN) ready
+#   を検知した瞬間に撃つ。異常検知の直後に撃つ版は、BlueZ がまだ処理中で
+#   connect が Operation already in progress (114) で弾かれていた。
+#
+# 抑制の考え方（過去の失敗から）: 発火そのものを止めてはいけない。
+#   クールダウンで発火を見送る版は、正しい瞬間を捉えながら 3 回連続で
+#   何もせず、症状が直らなかった。抑制はあくまで入力側に置く。
+#     - MASK       : 再接続直後に自分が出したログを異常として拾わない
+#     - レート監視 : 短時間に撃ちすぎたときだけ休む（暴走の最終防衛）
+#   確立を捉えたら原則として必ず撃つ。
+#
+# 注意: 対症療法。トランスポートが壊れる根本原因（"error 24" の正体）は未特定。
+#
+# 関連: bt-c50i-reconnect（実際の再接続、トップバーの手動ボタンと同じもの）
+
+set -u
+
+RECONNECT="${HOME}/.local/bin/bt-c50i-reconnect"
+FALLBACK_MAC="34:09:C9:EF:3B:7C"
+
+READY_GRACE=1    # ready 検知から撃つまでの猶予。BlueZ 側の後処理との競合を避ける
+FALLBACK=25      # 異常を見たのに ready が来ないまま この秒数 経ったら撃つ保険
+MASK=8           # 再接続の完了後この秒数に出る異常ログは自分が出したものと
+                 # みなして拾わない（発火は止めない。拾わないだけ）
+MAX_BURST=6      # RATE_WINDOW 内にこの回数を超えて撃ったら暴走とみなす
+RATE_WINDOW=180
+BACKOFF=600      # 暴走とみなしたときに休む秒数
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+if [[ ! -x "$RECONNECT" ]]; then
+  log "致命的: $RECONNECT が無いか実行できない"
+  exit 1
+fi
+
+pending=0        # 異常を検知して「確立待ち」の状態か
+pending_mac=""
+last_done=0      # 直近の再接続が完了した時刻（MASK の起点）
+resume_at=0
+fire_times=()
+
+fire() {
+  local why="$1" now mac out rc t kept
+  now=$(date +%s)
+
+  if (( now < resume_at )); then
+    log "暴走防止で休止中のため見送る (あと $(( resume_at - now ))s)"
+    return
+  fi
+
+  mac="${pending_mac:-$FALLBACK_MAC}"
+  log "再接続する (${why}): ${mac}"
+
+  out="$("$RECONNECT" "$mac" 2>&1)"; rc=$?
+  [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/  | /'
+
+  last_done=$(date +%s)
+
+  if (( rc == 0 )); then
+    log "再接続 成功: ${mac}"
+  else
+    log "再接続 失敗: ${mac}"
+  fi
+
+  # 発火レートを見る。窓の外に出た記録は捨てる。
+  fire_times+=("$now")
+  kept=()
+  for t in ${fire_times[@]+"${fire_times[@]}"}; do
+    (( now - t <= RATE_WINDOW )) && kept+=("$t")
+  done
+  fire_times=(${kept[@]+"${kept[@]}"})
+
+  if (( ${#fire_times[@]} > MAX_BURST )); then
+    resume_at=$(( now + BACKOFF ))
+    fire_times=()
+    log "${RATE_WINDOW}s で ${MAX_BURST} 回を超えた。${BACKOFF}s 休止する"
+  fi
+}
+
+log "開始 (ready_grace=${READY_GRACE}s fallback=${FALLBACK}s mask=${MASK}s burst=${MAX_BURST}/${RATE_WINDOW}s)"
+
+# WirePlumber(異常の検知) と bluetoothd(確立の検知) の両方を見る。片方は
+# --user、もう片方はシステムのジャーナルなので、印を付けて一本にまとめる。
+# sed -u はバッファリング無効化。プロセス置換なのは、パイプにするとループが
+# サブシェルになり pending などの更新が次の周回に残らないため。
+while true; do
+  if IFS= read -r -t "$FALLBACK" line; then
+    case "$line" in
+      # --- WirePlumber: 異常の検知
+      WP*"Failure in Bluetooth audio transport"*|\
+      WP*"running -> error"*|\
+      WP*"Failed to release transport"*|\
+      WP*"error 24"*)
+        now=$(date +%s)
+        # 再接続直後は自分が出したログなので拾わない
+        if (( now - last_done < MASK )); then
+          continue
+        fi
+        mac=$(printf '%s' "$line" | grep -oE 'dev_[0-9A-Fa-f_]{17}' | head -1 |
+              sed 's/^dev_//; s/_/:/g')
+        [[ -n "$mac" ]] && pending_mac="$mac"
+        if (( pending == 0 )); then
+          log "異常検知: ${line#WP }"
+          log "トランスポートが確立するのを待つ"
+        fi
+        pending=1
+        ;;
+
+      # --- bluetoothd: トランスポート確立。待っていたならこの瞬間に撃つ
+      BZ*": fd("*") ready"*)
+        (( pending )) || continue
+        mac=$(printf '%s' "$line" | grep -oE 'dev_[0-9A-Fa-f_]{17}' | head -1 |
+              sed 's/^dev_//; s/_/:/g')
+        [[ -n "$mac" ]] && pending_mac="$mac"
+        pending=0
+        log "確立を検知: ${line#BZ }"
+        sleep "$READY_GRACE"
+        fire "確立直後"
+        ;;
+    esac
+    continue
+  fi
+
+  # read がタイムアウト = 異常は見たが ready が来ないまま FALLBACK 秒経過
+  (( pending )) || continue
+  pending=0
+  log "確立を検知できないまま ${FALLBACK}s 経過"
+  fire "保険"
+done < <(
+  journalctl --user -u wireplumber -f -n0 -o cat 2>/dev/null | sed -u 's/^/WP /' &
+  journalctl -u bluetooth -f -n0 -o cat 2>/dev/null | sed -u 's/^/BZ /' &
+  wait
+)
