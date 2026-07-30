@@ -1,19 +1,25 @@
 #!/bin/bash
-# Whisper Assistant server launcher for VS Code whisper-assistant extension
-# Requires: faster-whisper or compatible server at port 4444
-# See: https://github.com/martinopensky/whisper-assistant
+# Whisper HTTP server for VS Code whisper-assistant extension
+# Requires: run ./whisper/install.sh first
 
 set -e
 
-PORT=4444
-MODEL="${WHISPER_MODEL:-large-v3}"
-DEVICE="${WHISPER_DEVICE:-cuda}"
+PORT="${PORT:-4444}"
+WHISPER_MODEL="${WHISPER_MODEL:-large-v3-turbo}"
+WHISPER_DEVICE="${WHISPER_DEVICE:-cpu}"
+VENV="$HOME/.local/share/whisper-server/venv"
 
-echo "Starting Whisper server on port $PORT (model: $MODEL, device: $DEVICE)..."
+if [ ! -f "$VENV/bin/python3" ]; then
+  echo "[ERROR] venv not found. Run: ./setup.sh --whisper"
+  exit 1
+fi
 
-# Adjust the path to wherever whisper server is installed
-python3 -m whisper_online_server \
-  --port "$PORT" \
-  --model "$MODEL" \
-  --device "$DEVICE" \
-  --language ja
+export PORT="$PORT"
+export WHISPER_MODEL="$WHISPER_MODEL"
+export WHISPER_DEVICE="$WHISPER_DEVICE"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# server.py is installed alongside this script as whisper-server.py
+SERVER_PY="$SCRIPT_DIR/whisper-server.py"
+[ -f "$SERVER_PY" ] || SERVER_PY="$SCRIPT_DIR/server.py"
+exec "$VENV/bin/python3" "$SERVER_PY"

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# 生成クリップを 1080×1920 ちょうどに揃える。
+#
+# なぜ必要か: LTX-2.3 は幅・高さとも 32 の倍数しか受け付けないので 1080 を直接出せず
+# 1088×1920 になる。この 8px の差を Palmier に持ち込むと 2 つ問題が起きる。
+#   1. 空のタイムラインに最初の動画クリップを載せた瞬間、タイムライン解像度が
+#      素材側（1088×1920）に書き換わる
+#   2. その状態で「1080p」書き出しすると 1080×1906 になる（幅を 1080 に合わせて
+#      アスペクト比を保つため）。9:16 納品としては仕様外
+#   1080×1920 のタイムラインに 1088 素材を置いた場合は横だけ 0.735% 縮む非等比スケール
+#   になる（Mac 側で PSNR 62.9dB により確認、クロップでもレターボックスでもない）
+#
+# usage: normalize-9x16 <input> [output]
+#        出力を省略すると <input の名前>_1080x1920.mp4 を同じディレクトリに作る
+set -euo pipefail
+
+W="${NORM_WIDTH:-1080}"
+H="${NORM_HEIGHT:-1920}"
+BITRATE="${NORM_BITRATE:-14M}"
+
+if [ $# -lt 1 ]; then
+  echo "usage: normalize-9x16 <input> [output]" >&2
+  exit 1
+fi
+
+IN="$1"
+[ -f "$IN" ] || { echo "ファイルではない: $IN" >&2; exit 1; }
+
+if [ $# -ge 2 ]; then
+  OUT="$2"
+else
+  DIR="$(dirname "$IN")"
+  BASE="$(basename "${IN%.*}")"
+  OUT="$DIR/${BASE}_${W}x${H}.mp4"
+fi
+
+SRC=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+        -of csv=p=0:s=x "$IN")
+
+if [ "$SRC" = "${W}x${H}" ]; then
+  echo "既に ${W}x${H}: $IN"
+  [ "$IN" != "$OUT" ] && cp -f "$IN" "$OUT"
+  echo "$OUT"
+  exit 0
+fi
+
+# 短辺を合わせて拡大 → 中央クロップ。1088×1920 なら左右 4px ずつ落ちるだけ
+ffmpeg -y -v error -i "$IN" \
+  -vf "scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}" \
+  -c:v h264_nvenc -preset p5 -b:v "$BITRATE" -pix_fmt yuv420p \
+  -c:a copy -movflags +faststart \
+  "$OUT"
+
+echo "$SRC → $(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$OUT")  $OUT"

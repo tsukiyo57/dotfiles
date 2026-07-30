@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# 生成物を配信ディレクトリへ置き、Palmier の import_media に渡す URL を出力する。
+#   publish-media out.mp4 [more.mp4 ...]
+# 同一ファイルシステムならハードリンクなので容量は増えない。
+set -euo pipefail
+
+# tailscale serve が TLS 終端しているポート。Palmier の import_media は https しか
+# 受け付けないので、生の 8795 ではなくこちらの URL を出す。
+PORT="${MEDIA_SHARE_PUBLIC_PORT:-8443}"
+ROOT="${MEDIA_SHARE_ROOT:-$HOME/media-share}"
+# MagicDNS の FQDN を既定にする。短縮名はローカルでは /etc/hosts の 127.0.0.1 に
+# 解決されてしまい、tailnet 越しの相手と挙動が食い違うため。
+HOST="${MEDIA_SHARE_HOST:-$(tailscale status --json 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null \
+  || hostname -s)}"
+DEST="$ROOT/published"
+
+if [ $# -lt 1 ]; then
+  echo "usage: publish-media <file> [<file>...]" >&2
+  exit 1
+fi
+
+mkdir -p "$DEST"
+
+for f in "$@"; do
+  if [ ! -f "$f" ]; then
+    echo "ファイルではない: $f" >&2
+    exit 1
+  fi
+  base="$(basename "$f")"
+  # 同名で中身が違うものが既にあるならタイムスタンプを付けて衝突を避ける
+  if [ -e "$DEST/$base" ] && ! cmp -s "$f" "$DEST/$base"; then
+    base="$(date +%Y%m%d-%H%M%S)-$base"
+  fi
+  ln -f "$f" "$DEST/$base" 2>/dev/null || cp -f "$f" "$DEST/$base"
+  python3 - "$HOST" "$PORT" "$base" <<'PY'
+import sys, urllib.parse
+host, port, name = sys.argv[1:4]
+print(f"https://{host}:{port}/published/{urllib.parse.quote(name)}")
+PY
+done

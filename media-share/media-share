@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# ~/media-share をローカルにだけ bind して HTTP 配信し、tailnet への公開は
+# `tailscale serve` の HTTPS に任せる。
+# 用途: GB10 で生成したクリップを、Mac の Palmier に import_media {url} で取り込ませる。
+# **Palmier の import_media は https の URL しか受け付けない**（http は "source.url must
+# use https" でスキーム段階で拒否される）。そのため TLS 終端が要る。
+set -euo pipefail
+
+PORT="${MEDIA_SHARE_PORT:-8795}"
+ROOT="${MEDIA_SHARE_ROOT:-$HOME/media-share}"
+BIND="${MEDIA_SHARE_BIND:-127.0.0.1}"
+
+mkdir -p "$ROOT"
+echo "media-share: $BIND:$PORT (root=$ROOT) — 公開は tailscale serve --https=8443 経由"
+IP="$BIND"
+
+# Range 対応版を使う（標準の http.server は Range を無視して常に全体を返す）
+SERVER="$(dirname "$(readlink -f "$0")")/media_share_server.py"
+[ -f "$SERVER" ] || SERVER="$HOME/dotfiles/media-share/media_share_server.py"
+
+exec python3 "$SERVER" "$PORT" "$IP" "$ROOT"
