@@ -150,6 +150,39 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$api/docs/lo
 [ "$code" = "200" ] && ok "If-Match なしなら素通しで足せる" \
                     || ng "If-Match なしで失敗した" "HTTP $code"
 
+# --- 13. 節を切る見出しを混ぜたら警告が返る（拒否はしない） ---
+printf '### 新しい記入\n\n## これは節を切る\n\n本文。\n' > "$ROOT/bad.txt"
+res=$(curl -s --max-time 5 -X POST \
+  "$api/docs/log.md/prepend?after=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("## ログ"))')" \
+  -H "X-Client: tester" --data-binary @"$ROOT/bad.txt")
+if printf '%s' "$res" | grep -q 'warning' && printf '%s' "$res" | grep -q '節が切れます'; then
+  ok "節を切る見出しに警告が返る"
+else
+  ng "警告が返らない" "$(printf '%s' "$res" | tr '\n' ' ' | head -c 160)"
+fi
+
+# --- 14. 深い見出しだけなら警告は出ない ---
+printf '### ふつうの記入\n\n#### 小見出し\n\n本文。\n' > "$ROOT/good.txt"
+res=$(curl -s --max-time 5 -X POST \
+  "$api/docs/log.md/prepend?after=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("## ログ"))')" \
+  -H "X-Client: tester" --data-binary @"$ROOT/good.txt")
+if printf '%s' "$res" | grep -q 'warning'; then
+  ng "問題ないのに警告が出た" "$(printf '%s' "$res" | tr '\n' ' ' | head -c 160)"
+else
+  ok "深い見出しだけなら警告は出ない"
+fi
+
+# --- 15. コードブロックの中の見出しは数えない ---
+printf '### 記入\n\n```\n## これはコード\n```\n\n本文。\n' > "$ROOT/fence.txt"
+res=$(curl -s --max-time 5 -X POST \
+  "$api/docs/log.md/prepend?after=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("## ログ"))')" \
+  -H "X-Client: tester" --data-binary @"$ROOT/fence.txt")
+if printf '%s' "$res" | grep -q 'warning'; then
+  ng "コードブロックの中を数えた" "$(printf '%s' "$res" | tr '\n' ' ' | head -c 160)"
+else
+  ok "コードブロックの中の見出しは数えない"
+fi
+
 echo
 echo "  通過 $pass / 失敗 $fail"
 [ "$fail" -eq 0 ]

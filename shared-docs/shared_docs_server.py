@@ -395,9 +395,46 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             merged = base[:where] + data + base[where:]
             tag = self._write_doc(path, merged)
             self._touch_meta(rel)
-        self._json(HTTPStatus.OK,
-                   {"path": rel, "etag": tag, "prepended": len(data),
-                    "at": where, "bytes": len(merged)}, {"ETag": tag})
+
+        warn = self._heading_warning(data, after)
+        body = {"path": rel, "etag": tag, "prepended": len(data),
+                "at": where, "bytes": len(merged)}
+        if warn:
+            body["warning"] = warn
+        self._json(HTTPStatus.OK, body, {"ETag": tag})
+
+    @staticmethod
+    def _heading_warning(data: bytes, after: str) -> str | None:
+        """足した中身が、差し込み先の節を切ってしまわないか見る。
+
+        **実際に壊れた。** `## ログ` の下に足した本文の中で `## ` を使ったので、
+        そこで節が終わった扱いになり、`?entries=N` の区切りも狂った。
+        **拒否はしない**（相手の文章に口を出すことになる）。**気づけるように
+        返り値に警告を載せるだけ。**
+        """
+        if not after.startswith("#"):
+            return None
+        level = len(after) - len(after.lstrip("#"))
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        infence = False
+        hits = []
+        for line in text.split("\n"):
+            if line.startswith("```"):
+                infence = not infence
+                continue
+            if infence or not line.startswith("#"):
+                continue
+            depth = len(line) - len(line.lstrip("#"))
+            if depth <= level:
+                hits.append(line[:40])
+        if not hits:
+            return None
+        return (f"足した中身に、差し込み先（{after}）と同じか浅い見出しが "
+                f"{len(hits)} 個あります。ここで節が切れます: "
+                + " / ".join(hits[:3]))
 
     def _wait(self, rel: str, query: dict):
         """変わるまで待つ。**相手の更新に反応するための口。**
