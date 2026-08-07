@@ -135,6 +135,21 @@ else
   ng "after が無いときの位置が違う" "$(curl -s "$api/docs/log.md" | head -1)"
 fi
 
+# --- 11. prepend に If-Match を付けると、古い ETag では 412 ---
+old=$(curl -sD - -o /dev/null --max-time 5 "$api/docs/log.md" | grep -i '^etag:' | tr -d '\r' | awk '{print $2}')
+curl -s -o /dev/null --max-time 5 -X POST "$api/docs/log.md/prepend" \
+  -H "X-Client: other" --data-binary "### 割り込み"$'\n'
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$api/docs/log.md/prepend" \
+  -H "If-Match: $old" -H "X-Client: tester" --data-binary "### 後から")
+[ "$code" = "412" ] && ok "古い ETag の prepend は 412 で止まる" \
+                    || ng "競合を検出できていない" "HTTP $code"
+
+# --- 12. If-Match を付けなければ従来どおり通る ---
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$api/docs/log.md/prepend" \
+  -H "X-Client: tester" --data-binary "### If-Match なし")
+[ "$code" = "200" ] && ok "If-Match なしなら素通しで足せる" \
+                    || ng "If-Match なしで失敗した" "HTTP $code"
+
 echo
 echo "  通過 $pass / 失敗 $fail"
 [ "$fail" -eq 0 ]

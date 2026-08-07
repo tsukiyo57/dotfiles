@@ -366,10 +366,19 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         after = (query.get("after") or [""])[0]
+        # **`If-Match` を任意で受ける。** 足すだけなので普通は要らないが、
+        # 相手が同じ時間に全文を PUT していると、こちらの追記が相手の
+        # スナップショットに上書きされて消える（実際に本文が消えた）。
+        # 検出したいときは付ける。付けなければ従来どおり素通し。
+        want = self.headers.get("If-Match")
 
         with WRITE_LOCK:
             got = self._read_doc(path)
             base = got[0] if got else b""
+            if want and want != (got[1] if got else ""):
+                self._error(HTTPStatus.PRECONDITION_FAILED,
+                            "相手が先に書いています。読み直してから足してください")
+                return
             if data and not data.endswith(b"\n"):
                 data += b"\n"
 

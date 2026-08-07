@@ -30,6 +30,10 @@ import urllib.request
 WAIT_TIMEOUT = 120
 RETRY_WAIT = 5
 
+# **失敗のたびに鳴らさない。** サーバーを入れ替えるだけで通知が何十回も出て、
+# 本題の書き込みが埋もれた。落ちているのは 1 回鳴らせば伝わる。
+FAIL_BEFORE_ALERT = 5     # これだけ連続で失敗して初めて 1 回鳴らす
+
 
 def fetch(url: str, timeout: int) -> tuple[int, dict | None]:
     try:
@@ -66,14 +70,28 @@ def main() -> int:
     print(f"監視開始（{len(seen)} 文書 / 版 {known[:8]} / 自分 = {args.me}）",
           flush=True)
 
+    fails = 0
+    alerted = False
     while True:
         q = urllib.parse.urlencode({"etag": known, "timeout": WAIT_TIMEOUT,
                                     "ignore": args.me})
         code, payload = fetch(f"{base}/docs-wait?{q}", WAIT_TIMEOUT + 20)
+        healthy = code in (200, 304)
+        if healthy and alerted:
+            # **304 でも復帰は復帰。** 「変化が無い」と「届かない」は違う。
+            # 200 を待つと、相手が黙っている間ずっと復帰を知らせられない。
+            print("[監視の復帰] 届くようになりました", flush=True)
+            alerted = False
+        if healthy:
+            fails = 0
+
         if code == 304 or not payload:
-            if code not in (200, 304):
-                print(f"[監視の異常] HTTP {code}（{RETRY_WAIT} 秒後に再試行）",
-                      flush=True)
+            if not healthy:
+                fails += 1
+                if fails == FAIL_BEFORE_ALERT:
+                    print(f"[監視の異常] {fails} 回続けて届きません"
+                          f"（HTTP {code}）。待ち続けます", flush=True)
+                    alerted = True
                 time.sleep(RETRY_WAIT)
             continue
 
