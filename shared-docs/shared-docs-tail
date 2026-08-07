@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""共有ドキュメントの変更を 1 行ずつ標準出力に流す。
+
+    shared-docs-tail [--url URL] [--me 名前]
+
+`shared-docs-watch` がデスクトップ通知を出すのに対し、こちらは**行を吐くだけ**。
+Claude Code の Monitor など、標準出力を拾う側に食わせるためのもの。
+
+**サーバーの ignore 判定に頼らない。** サーバーは「変わったかどうか」は判定
+できるが、返すのは常に全文書の一覧で、「どれが変わったか」は返さない。
+受け取る側が前回の etag を覚えて比べないと、変更元も対象も特定できない。
+実際、サーバー任せにしたら自分の書き込みで「相手が書きました」と出た。
+
+出力は 1 行 1 変更:
+
+    [書き込み] rs-macbook-air-2022 → palmier-mcp/STATUS.md
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WAIT_TIMEOUT = 120
+RETRY_WAIT = 5
+
+
+def fetch(url: str, timeout: int) -> tuple[int, dict | None]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as res:
+            if res.status == 304:
+                return 304, None
+            return res.status, json.load(res)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return 304, None
+        return exc.code, None
+    except (urllib.error.URLError, TimeoutError, OSError,
+            json.JSONDecodeError):
+        return 0, None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="共有ドキュメントの変更を行で流す")
+    ap.add_argument("--url", default=os.environ.get("SHARED_DOCS_URL",
+                                                    "http://127.0.0.1:8797"))
+    ap.add_argument("--me", default=os.environ.get("SHARED_DOCS_CLIENT")
+                    or socket.gethostname())
+    args = ap.parse_args()
+    base = args.url.rstrip("/")
+
+    # 起動時の状態を覚える。**ここで鳴らさない。** 起動しただけで
+    # 「全部変わった」と出すと、毎回ノイズから始まる。
+    code, payload = fetch(f"{base}/docs", 15)
+    if code != 200 or not payload:
+        print(f"[監視の異常] 一覧を取れません（HTTP {code}）", flush=True)
+        return 1
+    known = payload["etag"]
+    seen = {d["path"]: d["etag"] for d in payload["docs"]}
+    print(f"監視開始（{len(seen)} 文書 / 版 {known[:8]} / 自分 = {args.me}）",
+          flush=True)
+
+    while True:
+        q = urllib.parse.urlencode({"etag": known, "timeout": WAIT_TIMEOUT,
+                                    "ignore": args.me})
+        code, payload = fetch(f"{base}/docs-wait?{q}", WAIT_TIMEOUT + 20)
+        if code == 304 or not payload:
+            if code not in (200, 304):
+                print(f"[監視の異常] HTTP {code}（{RETRY_WAIT} 秒後に再試行）",
+                      flush=True)
+                time.sleep(RETRY_WAIT)
+            continue
+
+        known = payload.get("etag", known)
+        docs = payload.get("docs", [])
+
+        # **ここが要。** 前回の etag と突き合わせて、実際に変わったものだけ拾う。
+        changed = [d for d in docs if seen.get(d["path"]) != d["etag"]]
+        seen = {d["path"]: d["etag"] for d in docs}
+
+        for d in changed:
+            by = d.get("by")
+            if by == args.me:
+                continue          # 自分の書き込みは流さない
+            who = by or "（記名なし）"
+            print(f"[書き込み] {who} → {d['path']}", flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
