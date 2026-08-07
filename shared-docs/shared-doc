@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""共有ドキュメントを読み書きするクライアント。
+
+    shared-doc list                     置いてある文書の一覧
+    shared-doc get <path>               読む（標準出力へ）
+    shared-doc put <path> [file]        書く（省略時は標準入力）
+    shared-doc append <path> [file]     末尾に足す（衝突しない）
+    shared-doc wait <path> [--timeout N]  変わるまで待つ
+    shared-doc unread                   前回読んだ時から変わった文書を出す
+    shared-doc seen [path...]           読んだことにする（省略時は全部）
+
+GX10 からは 127.0.0.1、Mac からは tailnet の URL を見る。
+`SHARED_DOCS_URL` で上書きできる。
+
+**put は読んだ ETag を自動で付ける。** 相手が先に書いていれば 412 で止まるので、
+黙って上書きすることはない。止まったら読み直してから書く。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_URL = os.environ.get("SHARED_DOCS_URL", "http://127.0.0.1:8797")
+CLIENT = os.environ.get("SHARED_DOCS_CLIENT") or socket.gethostname()
+
+
+def request(method: str, path: str, data: bytes | None = None,
+            headers: dict | None = None, timeout: int = 30):
+    url = DEFAULT_URL.rstrip("/") + path
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, dict(res.headers), res.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+    except urllib.error.URLError as exc:
+        print(f"共有サーバーに繋がりません（{DEFAULT_URL}）: {exc.reason}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def quote(path: str) -> str:
+    return "/".join(urllib.parse.quote(p) for p in path.strip("/").split("/"))
+
+
+def load_state() -> dict:
+    code, _, body = request("GET", f"/state/{urllib.parse.quote(CLIENT)}")
+    if code != 200:
+        return {}
+    return json.loads(body).get("read", {})
+
+
+def save_state(read: dict) -> None:
+    request("PUT", f"/state/{urllib.parse.quote(CLIENT)}",
+            json.dumps({"read": read}).encode(),
+            {"Content-Type": "application/json"})
+
+
+def cmd_list(args) -> int:
+    code, _, body = request("GET", "/docs")
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    docs = json.loads(body)["docs"]
+    if not docs:
+        print("まだ何もありません")
+        return 0
+    read = load_state()
+    for d in docs:
+        mark = " " if read.get(d["path"]) == d["etag"] else "*"
+        print(f"{mark} {d['path']:<40} {d['bytes']:>7}B  {d['etag']}")
+    if any(read.get(d["path"]) != d["etag"] for d in docs):
+        print("\n* = 前回読んだ時から変わっています")
+    return 0
+
+
+def cmd_get(args) -> int:
+    code, headers, body = request("GET", f"/docs/{quote(args.path)}")
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    sys.stdout.write(body.decode())
+    if args.mark:
+        read = load_state()
+        read[args.path.strip("/")] = headers.get("ETag", "")
+        save_state(read)
+    return 0
+
+
+def cmd_put(args) -> int:
+    data = open(args.file, "rb").read() if args.file else sys.stdin.buffer.read()
+    # いま置かれているものの ETag を取ってから書く
+    code, headers, _ = request("GET", f"/docs/{quote(args.path)}")
+    etag = headers.get("ETag") if code == 200 else None
+    send = {"Content-Type": "text/markdown; charset=utf-8"}
+    if etag:
+        send["If-Match"] = etag
+    elif args.force:
+        send["If-Match"] = "*"
+    code, headers, body = request("PUT", f"/docs/{quote(args.path)}", data, send)
+    if code == 412:
+        print("相手が先に書き換えています。読み直してから書いてください:", file=sys.stderr)
+        print(f"  shared-doc get {args.path}", file=sys.stderr)
+        return 1
+    if code == 428:
+        print("If-Match が要ります（--force で上書きできますが、相手の変更を消します）",
+              file=sys.stderr)
+        return 1
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    res = json.loads(body)
+    print(f"書きました: {res['path']} ({res['bytes']}B, etag {res['etag']})")
+    read = load_state()
+    read[args.path.strip("/")] = res["etag"]
+    save_state(read)
+    return 0
+
+
+def cmd_append(args) -> int:
+    data = open(args.file, "rb").read() if args.file else sys.stdin.buffer.read()
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    code, _, body = request("POST", f"/docs/{quote(args.path)}/append", data,
+                            {"Content-Type": "text/markdown; charset=utf-8"})
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    res = json.loads(body)
+    print(f"足しました: {res['path']} (+{res['appended']}B, etag {res['etag']})")
+    read = load_state()
+    read[args.path.strip("/")] = res["etag"]
+    save_state(read)
+    return 0
+
+
+def cmd_wait(args) -> int:
+    read = load_state()
+    known = args.etag or read.get(args.path.strip("/"), "")
+    q = urllib.parse.urlencode({"etag": known, "timeout": args.timeout})
+    code, headers, body = request("GET", f"/docs/{quote(args.path)}/wait?{q}",
+                                  timeout=args.timeout + 15)
+    if code == 304:
+        print(f"変化なし（{args.timeout}秒）", file=sys.stderr)
+        return 3
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    sys.stdout.write(body.decode())
+    read[args.path.strip("/")] = headers.get("ETag", "")
+    save_state(read)
+    return 0
+
+
+def cmd_unread(args) -> int:
+    code, _, body = request("GET", "/docs")
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    read = load_state()
+    changed = [d for d in json.loads(body)["docs"] if read.get(d["path"]) != d["etag"]]
+    if not changed:
+        return 3          # 何も無いときは 3。フックが黙って抜けられるように
+    for d in changed:
+        print(f"{d['path']}\t{d['etag']}")
+    return 0
+
+
+def cmd_seen(args) -> int:
+    code, _, body = request("GET", "/docs")
+    if code != 200:
+        return 1
+    docs = {d["path"]: d["etag"] for d in json.loads(body)["docs"]}
+    read = load_state()
+    targets = [p.strip("/") for p in args.paths] if args.paths else list(docs)
+    for p in targets:
+        if p in docs:
+            read[p] = docs[p]
+    save_state(read)
+    print(f"{len(targets)} 件を読んだことにしました")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="共有ドキュメントの読み書き")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="一覧")
+    p = sub.add_parser("get", help="読む")
+    p.add_argument("path")
+    p.add_argument("--no-mark", dest="mark", action="store_false",
+                   help="既読にしない")
+    p = sub.add_parser("put", help="書く")
+    p.add_argument("path")
+    p.add_argument("file", nargs="?")
+    p.add_argument("--force", action="store_true",
+                   help="相手の変更を消してでも上書きする")
+    p = sub.add_parser("append", help="末尾に足す")
+    p.add_argument("path")
+    p.add_argument("file", nargs="?")
+    p = sub.add_parser("wait", help="変わるまで待つ")
+    p.add_argument("path")
+    p.add_argument("--timeout", type=int, default=30)
+    p.add_argument("--etag", default=None)
+    sub.add_parser("unread", help="前回から変わった文書を出す")
+    p = sub.add_parser("seen", help="読んだことにする")
+    p.add_argument("paths", nargs="*")
+
+    args = ap.parse_args()
+    return {
+        "list": cmd_list, "get": cmd_get, "put": cmd_put, "append": cmd_append,
+        "wait": cmd_wait, "unread": cmd_unread, "seen": cmd_seen,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

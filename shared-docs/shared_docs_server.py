@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""機械どうしで 1 つの文書を共有するための最小サーバー。
+
+    shared_docs_server.py <port> <bind-addr> <root>
+
+GX10 は常時起動、Mac はスリープする。**常時起動側に正本を置き、相手は HTTP で
+読み書きする。** SSH 鍵の設置が要らないので、片方が寝ていても構成が壊れない。
+
+## できること
+
+    GET  /docs                      一覧（名前・更新時刻・ETag）
+    GET  /docs/<path>               読む（ETag ヘッダつき）
+    PUT  /docs/<path>               書く（If-Match で楽観ロック）
+    POST /docs/<path>/append        末尾に足す（**衝突しない**。ログ向き）
+    GET  /docs/<path>/wait?etag=&timeout=   変わるまで待つ（long polling）
+    GET  /state/<client>            その相手が「どこまで読んだか」
+    PUT  /state/<client>            既読位置を記録する
+
+## 衝突をどう扱うか
+
+**上書きを黙って通さない。** PUT には直前に読んだ ETag を `If-Match` で付ける。
+相手が先に書いていれば 412 を返すので、読み直してから書き直す。
+
+ログのように「足すだけ」の用途は append を使う。こちらは順序が前後するだけで
+内容は失われない。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+MAX_BODY = 8 * 1024 * 1024          # 1 文書 8MB まで
+WAIT_MAX = 120                      # long polling の上限（秒）
+WAIT_POLL = 0.5                     # 変化を見に行く間隔
+
+WRITE_LOCK = threading.Lock()       # 読んで書き戻す経路を直列化する
+
+
+def etag_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+class SharedDocsHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    root = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # --- 応答 ---
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj, extra: dict | None = None):
+        self._send(code, json.dumps(obj, ensure_ascii=False, indent=2).encode(),
+                   "application/json; charset=utf-8", extra)
+
+    def _error(self, code: int, message: str):
+        self._json(code, {"error": message})
+
+    # --- パスの検証 ---
+
+    def _safe(self, rel: str, base: str) -> str | None:
+        """root の外を指す相対パスを弾く。"""
+        rel = rel.strip("/")
+        if not rel:
+            return None
+        target = os.path.realpath(os.path.join(base, rel))
+        root = os.path.realpath(base)
+        if target != root and not target.startswith(root + os.sep):
+            return None
+        return target
+
+    def _doc_path(self, rel: str) -> str | None:
+        return self._safe(rel, self.root)
+
+    def _read_doc(self, path: str) -> tuple[bytes, str] | None:
+        if not os.path.isfile(path):
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return data, etag_of(data)
+
+    def _write_doc(self, path: str, data: bytes) -> str:
+        """一時ファイル経由で置き換える。**名前は毎回変える。**
+
+        固定名にすると、並行した 2 本が同じ .tmp を奪い合って落ちる
+        （media-share と同じ轍。Obsidian/Knowledge/atomic-write-tempfile-name-collision）。
+        """
+        import tempfile
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                                   prefix=os.path.basename(path) + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        return etag_of(data)
+
+    # --- ルーティング ---
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        route = unquote(parsed.path)
+        query = parse_qs(parsed.query)
+
+        if route in ("/", "/docs"):
+            self._list_docs()
+            return
+
+        if route.startswith("/docs/"):
+            rel = route[len("/docs/"):]
+            if rel.endswith("/wait"):
+                self._wait(rel[: -len("/wait")], query)
+                return
+            self._get_doc(rel)
+            return
+
+        if route.startswith("/state/"):
+            self._get_state(route[len("/state/"):])
+            return
+
+        self._error(HTTPStatus.NOT_FOUND, "そのパスはありません")
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        route = unquote(urlparse(self.path).path)
+        if route.startswith("/docs/"):
+            self._put_doc(route[len("/docs/"):])
+            return
+        if route.startswith("/state/"):
+            self._put_state(route[len("/state/"):])
+            return
+        self._error(HTTPStatus.NOT_FOUND, "そのパスはありません")
+
+    def do_POST(self):
+        route = unquote(urlparse(self.path).path)
+        if route.startswith("/docs/") and route.endswith("/append"):
+            self._append(route[len("/docs/"): -len("/append")])
+            return
+        self._error(HTTPStatus.NOT_FOUND, "そのパスはありません")
+
+    # --- 実処理 ---
+
+    def _list_docs(self):
+        out = []
+        for dirpath, dirnames, files in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in sorted(files):
+                if name.startswith(".") or name.endswith(".tmp"):
+                    continue
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace(os.sep, "/")
+                try:
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                except OSError:
+                    continue
+                out.append({
+                    "path": rel,
+                    "bytes": len(data),
+                    "etag": etag_of(data),
+                    "modified": round(os.path.getmtime(full), 3),
+                })
+        self._json(HTTPStatus.OK, {"docs": out})
+
+    def _get_doc(self, rel: str):
+        path = self._doc_path(rel)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
+            return
+        got = self._read_doc(path)
+        if got is None:
+            self._error(HTTPStatus.NOT_FOUND, f"ありません: {rel}")
+            return
+        data, tag = got
+        if self.headers.get("If-None-Match") == tag:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", tag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send(HTTPStatus.OK, data, "text/markdown; charset=utf-8",
+                   {"ETag": tag,
+                    "X-Modified": str(round(os.path.getmtime(path), 3))})
+
+    def _body(self) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._error(HTTPStatus.BAD_REQUEST, "Content-Length が不正です")
+            return None
+        if length < 0 or length > MAX_BODY:
+            self._error(HTTPStatus.BAD_REQUEST, "本文の長さが不正です")
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _put_doc(self, rel: str):
+        path = self._doc_path(rel)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
+            return
+        data = self._body()
+        if data is None:
+            return
+
+        want = self.headers.get("If-Match")
+        with WRITE_LOCK:
+            got = self._read_doc(path)
+            current = got[1] if got else None
+            # **既にあるものを If-Match 無しで上書きさせない。**
+            # 相手の変更を黙って消す事故はこれで止まる。
+            if current is not None and want is None:
+                self._json(HTTPStatus.PRECONDITION_REQUIRED,
+                           {"error": "If-Match が要ります（先に GET して ETag を取る）",
+                            "etag": current})
+                return
+            if current is not None and want not in (current, "*"):
+                self._json(HTTPStatus.PRECONDITION_FAILED,
+                           {"error": "他の誰かが先に書き換えています。読み直してください",
+                            "etag": current, "your_etag": want})
+                return
+            tag = self._write_doc(path, data)
+        self._json(HTTPStatus.OK, {"path": rel, "etag": tag, "bytes": len(data)},
+                   {"ETag": tag})
+
+    def _append(self, rel: str):
+        """末尾に足す。**衝突しない**ので、ログの追記はこちらを使う。"""
+        path = self._doc_path(rel)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
+            return
+        data = self._body()
+        if data is None:
+            return
+        with WRITE_LOCK:
+            got = self._read_doc(path)
+            base = got[0] if got else b""
+            if base and not base.endswith(b"\n"):
+                base += b"\n"
+            tag = self._write_doc(path, base + data)
+        self._json(HTTPStatus.OK, {"path": rel, "etag": tag, "appended": len(data)},
+                   {"ETag": tag})
+
+    def _wait(self, rel: str, query: dict):
+        """変わるまで待つ。**相手の更新に反応するための口。**
+
+        呼ぶ側は直前に読んだ ETag を渡す。違えばすぐ返り、同じなら変わるまで待つ。
+        timeout まで変わらなければ 304。切れたら呼び直せばよい。
+        """
+        path = self._doc_path(rel)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
+            return
+        known = (query.get("etag") or [""])[0]
+        try:
+            timeout = min(WAIT_MAX, max(1, int((query.get("timeout") or ["30"])[0])))
+        except ValueError:
+            timeout = 30
+
+        deadline = time.monotonic() + timeout
+        while True:
+            got = self._read_doc(path)
+            tag = got[1] if got else ""
+            if tag != known:
+                if got is None:
+                    self._error(HTTPStatus.NOT_FOUND, f"ありません: {rel}")
+                    return
+                self._send(HTTPStatus.OK, got[0], "text/markdown; charset=utf-8",
+                           {"ETag": tag,
+                            "X-Modified": str(round(os.path.getmtime(path), 3))})
+                return
+            if time.monotonic() >= deadline:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", tag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            time.sleep(WAIT_POLL)
+
+    # --- 既読位置 ---
+
+    def _state_path(self, client: str) -> str | None:
+        base = os.path.join(self.root, ".read-state")
+        os.makedirs(base, exist_ok=True)
+        if not client or "/" in client or client.startswith("."):
+            return None
+        return os.path.join(base, f"{client}.json")
+
+    def _get_state(self, client: str):
+        path = self._state_path(client)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "クライアント名が不正です")
+            return
+        if not os.path.isfile(path):
+            self._json(HTTPStatus.OK, {"client": client, "read": {}})
+            return
+        with open(path) as fh:
+            self._json(HTTPStatus.OK, json.load(fh))
+
+    def _put_state(self, client: str):
+        path = self._state_path(client)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "クライアント名が不正です")
+            return
+        data = self._body()
+        if data is None:
+            return
+        try:
+            payload = json.loads(data or b"{}")
+        except json.JSONDecodeError:
+            self._error(HTTPStatus.BAD_REQUEST, "JSON として読めません")
+            return
+        with WRITE_LOCK:
+            self._write_doc(path, json.dumps(
+                {"client": client, "read": payload.get("read", {}),
+                 "updated": round(time.time(), 3)},
+                ensure_ascii=False, indent=2).encode())
+        self._json(HTTPStatus.OK, {"client": client, "saved": True})
+
+
+def main() -> int:
+    if len(sys.argv) < 4:
+        print("usage: shared_docs_server.py <port> <bind-addr> <root>", file=sys.stderr)
+        return 1
+    port, bind, root = int(sys.argv[1]), sys.argv[2], os.path.abspath(sys.argv[3])
+    os.makedirs(root, exist_ok=True)
+    SharedDocsHandler.root = root
+    with ThreadingHTTPServer((bind, port), SharedDocsHandler) as httpd:
+        httpd.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,12 @@
+[Unit]
+Description=shared-docs: Mac と GX10 で 1 つの文書を共有する (port 8797)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/shared_docs_server.py 8797 127.0.0.1 %h/shared
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
