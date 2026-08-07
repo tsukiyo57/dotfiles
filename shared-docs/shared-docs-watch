@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""共有ドキュメントを常駐監視し、相手が書いたらデスクトップ通知を出す。
+
+    shared-docs-watch [--url URL] [--client 名前]
+
+**フックだけでは「次に話しかけたとき」までは気づけない。** こちらは常駐して
+long polling で待ち、相手が書いた瞬間に通知を出す。
+
+自分（このマシン）が書いたものでは鳴らない。サーバーが最終更新者を記録して
+いるので、`ignore` に自分の名前を渡して除外する。
+
+systemd --user で常駐させる（`shared-docs-watch.service`）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WAIT_TIMEOUT = 90          # 1 回の long polling で待つ秒数
+RETRY_WAIT = 5             # サーバーに繋がらないときの再試行間隔
+NOTIFY_APP = "共有ドキュメント"
+
+
+def notify(title: str, body: str) -> None:
+    """デスクトップ通知を出す。
+
+    **出したことは必ずログにも残す。** 通知は消えるので、後から
+    「本当に鳴ったのか」を追えないと検証できない。
+    """
+    sent = False
+    if shutil.which("notify-send"):
+        try:
+            r = subprocess.run(
+                ["notify-send", "--app-name", NOTIFY_APP,
+                 "--urgency", "normal", "--icon", "document-edit",
+                 title, body],
+                check=False, timeout=10)
+            sent = (r.returncode == 0)
+        except (OSError, subprocess.TimeoutExpired):
+            sent = False
+    flat = body.replace("\n", " ")
+    mark = "通知" if sent else "通知できず"
+    print(f"[{time.strftime('%H:%M:%S')}] {mark}: {title} — {flat}", flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="共有ドキュメントの常駐監視")
+    ap.add_argument("--url", default=os.environ.get("SHARED_DOCS_URL",
+                                                    "http://127.0.0.1:8797"))
+    ap.add_argument("--client", default=os.environ.get("SHARED_DOCS_CLIENT")
+                    or socket.gethostname())
+    args = ap.parse_args()
+    base = args.url.rstrip("/")
+
+    known = ""
+    seen: dict[str, str] = {}
+    print(f"監視を開始します: {base}（自分 = {args.client}）", flush=True)
+
+    while True:
+        q = urllib.parse.urlencode({
+            "etag": known, "timeout": WAIT_TIMEOUT, "ignore": args.client})
+        try:
+            with urllib.request.urlopen(f"{base}/docs-wait?{q}",
+                                        timeout=WAIT_TIMEOUT + 20) as res:
+                if res.status == 304:
+                    known = res.headers.get("ETag", known)
+                    continue
+                payload = json.load(res)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                known = exc.headers.get("ETag", known)
+                continue
+            time.sleep(RETRY_WAIT)
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            # サーバーが落ちている / 再起動中。**黙って待ち続ける。**
+            time.sleep(RETRY_WAIT)
+            continue
+
+        known = payload.get("etag", known)
+        docs = payload.get("docs", [])
+
+        # 初回は現状を覚えるだけ。**起動しただけで全部鳴らさない。**
+        if not seen:
+            seen = {d["path"]: d["etag"] for d in docs}
+            continue
+
+        changed = [d for d in docs
+                   if seen.get(d["path"]) != d["etag"] and d.get("by") != args.client]
+        seen = {d["path"]: d["etag"] for d in docs}
+        if not changed:
+            continue
+
+        who = {d.get("by") for d in changed if d.get("by")}
+        names = "、".join(sorted(who)) if who else "相手"
+        lines = "\n".join(f"・{d['path']}" for d in changed[:5])
+        if len(changed) > 5:
+            lines += f"\n…ほか {len(changed) - 5} 件"
+        notify(f"{names} が書きました（{len(changed)} 件）", lines)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

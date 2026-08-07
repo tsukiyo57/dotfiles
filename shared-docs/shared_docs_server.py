@@ -40,7 +40,13 @@ MAX_BODY = 8 * 1024 * 1024          # 1 文書 8MB まで
 WAIT_MAX = 120                      # long polling の上限（秒）
 WAIT_POLL = 0.5                     # 変化を見に行く間隔
 
+CATALOG_HISTORY = 64                # 覚えておく一覧スナップショットの数
+
 WRITE_LOCK = threading.Lock()       # 読んで書き戻す経路を直列化する
+_CATALOG_LOCK = threading.Lock()
+# digest → {path: etag}。待っている側が「どの文書が変わったか」を出すのに使う。
+# **一覧の by だけでは足りない。** 触っていない文書の過去の書き手が混ざる。
+_CATALOG_SEEN: dict[str, dict[str, str]] = {}
 
 
 def etag_of(data: bytes) -> str:
@@ -97,6 +103,29 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             data = fh.read()
         return data, etag_of(data)
 
+    def _touch_meta(self, rel: str) -> None:
+        """誰が書いたかを残す。**監視が自分の書き込みで鳴らないため。**"""
+        who = self.headers.get("X-Client") or "unknown"
+        meta_dir = os.path.join(self.root, ".meta")
+        os.makedirs(meta_dir, exist_ok=True)
+        safe = rel.strip("/").replace("/", "__")
+        try:
+            with open(os.path.join(meta_dir, safe + ".json"), "w") as fh:
+                json.dump({"by": who, "at": round(time.time(), 3)}, fh)
+        except OSError:
+            pass
+
+    def _meta_of(self, rel: str) -> dict:
+        safe = rel.strip("/").replace("/", "__")
+        p = os.path.join(self.root, ".meta", safe + ".json")
+        if not os.path.isfile(p):
+            return {}
+        try:
+            with open(p) as fh:
+                return json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return {}
+
     def _write_doc(self, path: str, data: bytes) -> str:
         """一時ファイル経由で置き換える。**名前は毎回変える。**
 
@@ -126,6 +155,10 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
 
         if route in ("/", "/docs"):
             self._list_docs()
+            return
+
+        if route == "/docs-wait":
+            self._wait_any(query)
             return
 
         if route.startswith("/docs/"):
@@ -164,26 +197,15 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
     # --- 実処理 ---
 
     def _list_docs(self):
-        out = []
-        for dirpath, dirnames, files in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-            for name in sorted(files):
-                if name.startswith(".") or name.endswith(".tmp"):
-                    continue
-                full = os.path.join(dirpath, name)
-                rel = os.path.relpath(full, self.root).replace(os.sep, "/")
-                try:
-                    with open(full, "rb") as fh:
-                        data = fh.read()
-                except OSError:
-                    continue
-                out.append({
-                    "path": rel,
-                    "bytes": len(data),
-                    "etag": etag_of(data),
-                    "modified": round(os.path.getmtime(full), 3),
-                })
-        self._json(HTTPStatus.OK, {"docs": out})
+        """一覧を返す。
+
+        **走査は `_catalog()` に寄せる。** 以前ここに同じ走査をもう 1 つ
+        持っていて、digest は一致するのに `_catalog()` 側のスナップショットが
+        残らなかった。結果、ここで取った ETag を `/docs-wait` に渡すと
+        「前の状態が分からない」扱いになり、ignore が効かなかった。
+        """
+        digest, rows = self._catalog()
+        self._json(HTTPStatus.OK, {"docs": rows, "etag": digest}, {"ETag": digest})
 
     def _get_doc(self, rel: str):
         path = self._doc_path(rel)
@@ -242,6 +264,7 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
                             "etag": current, "your_etag": want})
                 return
             tag = self._write_doc(path, data)
+            self._touch_meta(rel)
         self._json(HTTPStatus.OK, {"path": rel, "etag": tag, "bytes": len(data)},
                    {"ETag": tag})
 
@@ -260,6 +283,7 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             if base and not base.endswith(b"\n"):
                 base += b"\n"
             tag = self._write_doc(path, base + data)
+            self._touch_meta(rel)
         self._json(HTTPStatus.OK, {"path": rel, "etag": tag, "appended": len(data)},
                    {"ETag": tag})
 
@@ -298,6 +322,82 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             time.sleep(WAIT_POLL)
+
+    def _catalog(self) -> tuple[str, list]:
+        """いま置かれている全文書の (まとめた ETag, 一覧) を返す。"""
+        rows = []
+        for dirpath, dirnames, files in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in sorted(files):
+                if name.startswith(".") or name.endswith(".tmp"):
+                    continue
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace(os.sep, "/")
+                try:
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                except OSError:
+                    continue
+                rows.append({"path": rel, "etag": etag_of(data),
+                             "bytes": len(data),
+                             "modified": round(os.path.getmtime(full), 3),
+                             **self._meta_of(rel)})
+        digest = etag_of(json.dumps([(r["path"], r["etag"]) for r in rows],
+                                    sort_keys=True).encode())
+        # 待っている側が「どこから変わったか」を出せるように、この digest
+        # 時点の中身を覚えておく。**上限を切る**（放っておくと際限なく増える）。
+        with _CATALOG_LOCK:
+            _CATALOG_SEEN[digest] = {r["path"]: r["etag"] for r in rows}
+            while len(_CATALOG_SEEN) > CATALOG_HISTORY:
+                _CATALOG_SEEN.pop(next(iter(_CATALOG_SEEN)))
+        return digest, rows
+
+    def _wait_any(self, query: dict):
+        """**どれか 1 つでも変わるまで待つ。** 常駐監視はこれを叩き続ける。
+
+        1 文書ごとに wait を張ると、文書が増えるたびに接続が増える。
+        まとめた ETag で待てば 1 本で済む。
+        """
+        known = (query.get("etag") or [""])[0]
+        ignore = (query.get("ignore") or [""])[0]      # この相手の書き込みは無視
+        try:
+            timeout = min(WAIT_MAX, max(1, int((query.get("timeout") or ["60"])[0])))
+        except ValueError:
+            timeout = 60
+
+        deadline = time.monotonic() + timeout
+        while True:
+            digest, rows = self._catalog()
+            if digest != known:
+                # **「変わった文書」を先に絞る。** 全文書の by を見ると、
+                # 触っていない文書の過去の書き手まで数に入る。文書が 2 つ以上
+                # あると、自分が 1 つ書いただけで「相手が書いた」ことになって
+                # 返ってしまう（Mac から ignore が効かないと指摘された原因）。
+                prev = _CATALOG_SEEN.get(known)
+                if prev is not None:
+                    changed = [r for r in rows if prev.get(r["path"]) != r["etag"]]
+                else:
+                    # 履歴が無い（初回、または古すぎて落ちた）ときは全部を変更扱い。
+                    # **黙って握り潰さない。** 取りこぼすより多く鳴らす方が安全。
+                    changed = rows
+                if ignore:
+                    changed = [r for r in changed if r.get("by") != ignore]
+                if not changed:
+                    known = digest       # 既知にして待ち続ける
+                    time.sleep(WAIT_POLL)
+                    if time.monotonic() >= deadline:
+                        break
+                    continue
+                self._json(HTTPStatus.OK, {"etag": digest, "docs": rows},
+                           {"ETag": digest})
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(WAIT_POLL)
+        self.send_response(HTTPStatus.NOT_MODIFIED)
+        self.send_header("ETag", self._catalog()[0])
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     # --- 既読位置 ---
 

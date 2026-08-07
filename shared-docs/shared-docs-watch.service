@@ -1,0 +1,15 @@
+[Unit]
+Description=shared-docs-watch: 相手が共有ドキュメントを書いたらデスクトップ通知を出す
+After=shared-docs.service
+Wants=shared-docs.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/shared-docs-watch
+Restart=always
+RestartSec=5
+# notify-send はセッションの DBus を使う。systemd --user なら引き継がれる。
+Environment=SHARED_DOCS_URL=http://127.0.0.1:8797
+
+[Install]
+WantedBy=default.target
