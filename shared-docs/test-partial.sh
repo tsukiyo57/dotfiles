@@ -184,5 +184,23 @@ else
 fi
 
 echo
+# --- after を忘れたときに気づけるか ---
+# **実際にやった。** ログのエントリを after 無しで足したら、# 題名より前に入った
+printf '# 試し\n\n## ログ\n\n### 既存\n本文\n' > "$ROOT/place-src.md"
+curl -s --max-time 15 -X PUT "$api/docs/place-test.md" --data-binary @"$ROOT/place-src.md" \
+  -H 'Content-Type: text/markdown' >/dev/null
+printf '### 新しい\n中身\n' > "$ROOT/entry.md"
+
+w=$(curl -s --max-time 15 -X POST "$api/docs/place-test.md/prepend" \
+  --data-binary @"$ROOT/entry.md" -H 'Content-Type: text/markdown' \
+  | python3 -c 'import sys,json;print("warning" in json.load(sys.stdin))')
+[ "$w" = "True" ] && ok "after 無しで ### を足すと警告が出る" \
+                  || ng "警告が出ない" "先頭に入っても気づけない"
+
+w=$(curl -s --max-time 15 -X POST "$api/docs/place-test.md/prepend?after=%23%23%20%E3%83%AD%E3%82%B0" \
+  --data-binary @"$ROOT/entry.md" -H 'Content-Type: text/markdown' \
+  | python3 -c 'import sys,json;print("warning" in json.load(sys.stdin))')
+[ "$w" = "False" ] && ok "after を付ければ警告は出ない" || ng "正しい使い方で警告が出る" "塞ぎすぎ"
+
 echo "  通過 $pass / 失敗 $fail"
 [ "$fail" -eq 0 ]

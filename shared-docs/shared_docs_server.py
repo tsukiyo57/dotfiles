@@ -396,12 +396,36 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             tag = self._write_doc(path, merged)
             self._touch_meta(rel)
 
-        warn = self._heading_warning(data, after)
+        warn = self._heading_warning(data, after) or self._placement_warning(base, data, after)
         body = {"path": rel, "etag": tag, "prepended": len(data),
                 "at": where, "bytes": len(merged)}
         if warn:
             body["warning"] = warn
         self._json(HTTPStatus.OK, body, {"ETag": tag})
+
+    @staticmethod
+    def _placement_warning(base: bytes, data: bytes, after: str) -> str | None:
+        """`after` を忘れて、文書の題名より前に置いていないか見る。
+
+        **実際にやった。** ログのエントリ（`###`）を `after` 無しで足したら、
+        `# 題名` より前に入り、文書の構造が壊れた。**拒否はしない**
+        （先頭に置きたい正当な場合もある）。**気づけるようにするだけ。**
+        """
+        if after:
+            return None
+        try:
+            head = data.decode("utf-8").lstrip().split("\n", 1)[0]
+            body = base.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if not head.startswith("###"):
+            return None
+        tops = [ln for ln in body.split("\n")[:200]
+                if ln.startswith("# ") or ln.startswith("## ")]
+        if not tops:
+            return None
+        return (f"`after` を指定していないので、文書の先頭（{tops[0][:30]} より前）に "
+                f"入りました。ログに足すつもりなら `?after=## ログ` を付けてください")
 
     @staticmethod
     def _heading_warning(data: bytes, after: str) -> str | None:
