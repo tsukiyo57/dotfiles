@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""ログを溜めた共有ドキュメントを、最新 N 件だけ残して切り出す。
+
+    shared-doc-rotate <path> [--keep 5] [--marker '## ログ'] [--sep '### ']
+                             [--url URL] [--client 名前] [--dry-run]
+
+**放っておくと際限なく育つ。** 実測で 29 エントリ / 122KB まで来た。読む側は
+`?entries=N` で頭だけ取れるが、**それでも前文と最新分を毎回往復する。**
+古いものは別ファイルへ移して、正本を軽く保つ。
+
+切り出し先は `<name>-archive.md`。**消さない。** 経緯を追う必要が出たときに
+読めなくなると困る。正本には「どこへ移したか」を 1 行残す。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def req(method: str, url: str, data: bytes | None = None,
+        headers: dict | None = None) -> tuple[int, bytes, dict]:
+    r = urllib.request.Request(url, data=data, method=method,
+                               headers=headers or {})
+    try:
+        with urllib.request.urlopen(r, timeout=30) as res:
+            return res.status, res.read(), dict(res.headers)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(), dict(exc.headers)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"届きません: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ログを切り出して正本を軽くする")
+    ap.add_argument("path", help="共有ドキュメントのパス（例 palmier-mcp/STATUS.md）")
+    ap.add_argument("--keep", type=int, default=5, help="残すエントリ数（既定 5）")
+    ap.add_argument("--marker", default="## ログ", help="ログ節の見出し")
+    ap.add_argument("--sep", default="### ", help="エントリの区切り")
+    ap.add_argument("--url", default=os.environ.get("SHARED_DOCS_URL",
+                                                    "http://127.0.0.1:8797"))
+    ap.add_argument("--client", default=os.environ.get("SHARED_DOCS_CLIENT")
+                    or socket.gethostname())
+    ap.add_argument("--dry-run", action="store_true", help="何が起きるかだけ出す")
+    args = ap.parse_args()
+
+    base = args.url.rstrip("/")
+    doc = f"{base}/docs/{urllib.parse.quote(args.path)}"
+
+    code, body, hdr = req("GET", doc)
+    if code != 200:
+        print(f"読めません（HTTP {code}）: {args.path}", file=sys.stderr)
+        return 1
+    etag = hdr.get("ETag", "")
+    src = body.decode("utf-8")
+
+    if args.marker not in src:
+        print(f"「{args.marker}」がありません。切り出す場所を決められません",
+              file=sys.stderr)
+        return 1
+    at = src.index(args.marker)
+    head, log = src[:at], src[at:]
+
+    idxs = [m.start() for m in re.finditer("^" + re.escape(args.sep), log, flags=re.M)]
+    if len(idxs) <= args.keep:
+        print(f"{len(idxs)} エントリ。{args.keep} 以下なので何もしません")
+        return 0
+
+    cut = idxs[args.keep]
+    keep_part, move_part = log[:cut], log[cut:]
+
+    stem, ext = os.path.splitext(args.path)
+    archive = f"{stem}-archive{ext or '.md'}"
+
+    print(f"{args.path}")
+    print(f"  いま      {len(src):>7,} 字 / {len(idxs)} エントリ")
+    print(f"  残す      {len(head) + len(keep_part):>7,} 字 / {args.keep} エントリ")
+    print(f"  移す      {len(move_part):>7,} 字 / {len(idxs) - args.keep} エントリ")
+    print(f"  移し先    {archive}")
+    if args.dry_run:
+        print("  （--dry-run なので書きません）")
+        return 0
+
+    # 1. 先に切り出し先へ足す。**正本を削るのは、移し終えてから。**
+    #    順序を逆にすると、途中で落ちたときにログが消える。
+    hdrs = {"X-Client": args.client, "Content-Type": "text/markdown; charset=utf-8"}
+    code, body, _ = req("GET", f"{base}/docs/{urllib.parse.quote(archive)}")
+    if code == 200:
+        # 既にある。新しいものが上に来るよう、頭に足す
+        code2, body2, _ = req(
+            "POST", f"{base}/docs/{urllib.parse.quote(archive)}/prepend",
+            move_part.encode(), hdrs)
+    else:
+        intro = (f"# {os.path.basename(stem)} の過去ログ\n\n"
+                 f"`{args.path}` から切り出したもの。**新しいものが上。**\n"
+                 f"正本が育ちすぎると読む側の負担になるので、"
+                 f"最新 {args.keep} 件だけを正本に残している。\n\n")
+        code2, body2, _ = req("PUT", f"{base}/docs/{urllib.parse.quote(archive)}",
+                              (intro + move_part).encode(), hdrs)
+    if code2 not in (200, 201):
+        print(f"切り出し先に書けません（HTTP {code2}）: "
+              f"{body2.decode('utf-8', 'replace')[:200]}", file=sys.stderr)
+        return 1
+
+    # 2. 正本を差し替える。**移した先を本文に書き残す。**
+    note = (f"> 過去のログは [{os.path.basename(archive)}]({os.path.basename(archive)}) "
+            f"にあります（{len(idxs) - args.keep} 件）。\n\n")
+    marker_line_end = keep_part.index("\n") + 1
+    new_log = keep_part[:marker_line_end] + "\n" + note + keep_part[marker_line_end:].lstrip("\n")
+    code3, body3, _ = req("PUT", doc, (head + new_log).encode(),
+                          {**hdrs, "If-Match": etag})
+    if code3 == 412:
+        print("相手が先に書いています。読み直してからやり直してください",
+              file=sys.stderr)
+        return 1
+    if code3 != 200:
+        print(f"正本を書けません（HTTP {code3}）: "
+              f"{body3.decode('utf-8', 'replace')[:200]}", file=sys.stderr)
+        return 1
+
+    after = len(head + new_log)
+    print(f"\n  → {len(src):,} 字 → {after:,} 字（{100 - after * 100 // len(src)}% 減）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

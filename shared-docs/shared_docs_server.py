@@ -166,7 +166,7 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             if rel.endswith("/wait"):
                 self._wait(rel[: -len("/wait")], query)
                 return
-            self._get_doc(rel)
+            self._get_doc(rel, query)
             return
 
         if route.startswith("/state/"):
@@ -188,7 +188,13 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
         self._error(HTTPStatus.NOT_FOUND, "そのパスはありません")
 
     def do_POST(self):
-        route = unquote(urlparse(self.path).path)
+        parsed = urlparse(self.path)
+        route = unquote(parsed.path)
+        query = parse_qs(parsed.query)
+        if route.startswith("/docs/") and route.endswith("/prepend"):
+            self._prepend(route[len("/docs/"): -len("/prepend")], query)
+            return
+
         if route.startswith("/docs/") and route.endswith("/append"):
             self._append(route[len("/docs/"): -len("/append")])
             return
@@ -207,7 +213,22 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
         digest, rows = self._catalog()
         self._json(HTTPStatus.OK, {"docs": rows, "etag": digest}, {"ETag": digest})
 
-    def _get_doc(self, rel: str):
+    def _get_doc(self, rel: str, query: dict | None = None):
+        """文書を返す。**部分だけ取れる。**
+
+        ログを溜めた文書は大きくなる（実測 118KB / 29 エントリ）。相手の
+        最新の書き込みを見たいだけなら全部は要らない。**読む側のトークンを
+        食わないよう、頭だけ取れる口を用意する。**
+
+            ?entries=2            先頭 2 エントリ（`## ログ` 以降を `### ` で区切る）
+            ?entries=2&sep=## 　  区切りの見出しを変える
+            ?bytes=4000           先頭 4000 バイト（区切りに依存しない）
+
+        **ETag は必ず全文のもの**を返す。部分のハッシュを返すと、それを
+        `If-Match` に使ったとき全文と食い違って書き込みが通らなくなる。
+        削った場合は `X-Truncated: 1` と `X-Full-Bytes` を添える。
+        """
+        query = query or {}
         path = self._doc_path(rel)
         if path is None:
             self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
@@ -223,9 +244,48 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self._send(HTTPStatus.OK, data, "text/markdown; charset=utf-8",
-                   {"ETag": tag,
-                    "X-Modified": str(round(os.path.getmtime(path), 3))})
+
+        full = len(data)
+        extra = {"ETag": tag,
+                 "X-Modified": str(round(os.path.getmtime(path), 3))}
+
+        n_entries = (query.get("entries") or [""])[0]
+        n_bytes = (query.get("bytes") or [""])[0]
+        sep = (query.get("sep") or ["### "])[0]
+
+        if n_entries:
+            try:
+                want = max(1, int(n_entries))
+            except ValueError:
+                self._error(HTTPStatus.BAD_REQUEST, "entries は整数で渡してください")
+                return
+            needle = ("\n" + sep).encode()
+            cut, at = None, 0
+            for _ in range(want + 1):
+                idx = data.find(needle, at)
+                if idx < 0:
+                    cut = None
+                    break
+                cut, at = idx + 1, idx + 1
+            # want+1 個目の見出しが見つかった位置までが「先頭 want エントリ」
+            if cut is not None and cut < full:
+                data = data[:cut]
+        elif n_bytes:
+            try:
+                want = max(1, int(n_bytes))
+            except ValueError:
+                self._error(HTTPStatus.BAD_REQUEST, "bytes は整数で渡してください")
+                return
+            if want < full:
+                # 文字の途中で切らない
+                data = data[:want]
+                while data and (data[-1] & 0xC0) == 0x80:
+                    data = data[:-1]
+
+        if len(data) < full:
+            extra["X-Truncated"] = "1"
+            extra["X-Full-Bytes"] = str(full)
+        self._send(HTTPStatus.OK, data, "text/markdown; charset=utf-8", extra)
 
     def _body(self) -> bytes | None:
         try:
@@ -286,6 +346,49 @@ class SharedDocsHandler(BaseHTTPRequestHandler):
             self._touch_meta(rel)
         self._json(HTTPStatus.OK, {"path": rel, "etag": tag, "appended": len(data)},
                    {"ETag": tag})
+
+    def _prepend(self, rel: str, query: dict):
+        """先頭に足す。**新しいものを上に置くログのための口。**
+
+        `append` があるのに要るのは、**ログを新しい順に並べているから**。
+        末尾に足せば古い側に積まれる。かといって PUT で書き直すと、
+        **文書全体を読んで書き戻すことになる。** 118KB の文書に 2KB 足すのに
+        118KB を往復させるのは無駄で、読む側のトークンも食う。
+
+        `after` を渡すと、その行の**次**に挿入する（例: `after=## ログ`）。
+        見つからなければ文書の先頭に置く。**黙って末尾に回さない。**
+        """
+        path = self._doc_path(rel)
+        if path is None:
+            self._error(HTTPStatus.BAD_REQUEST, "パスが不正です")
+            return
+        data = self._body()
+        if data is None:
+            return
+        after = (query.get("after") or [""])[0]
+
+        with WRITE_LOCK:
+            got = self._read_doc(path)
+            base = got[0] if got else b""
+            if data and not data.endswith(b"\n"):
+                data += b"\n"
+
+            where = 0
+            if after:
+                needle = after.encode()
+                idx = base.find(needle)
+                if idx >= 0:
+                    nl = base.find(b"\n", idx)
+                    where = len(base) if nl < 0 else nl + 1
+                    # 見出しの直後の空行も飛ばす（本文が見出しにくっつかないように）
+                    while base[where:where + 1] == b"\n":
+                        where += 1
+            merged = base[:where] + data + base[where:]
+            tag = self._write_doc(path, merged)
+            self._touch_meta(rel)
+        self._json(HTTPStatus.OK,
+                   {"path": rel, "etag": tag, "prepended": len(data),
+                    "at": where, "bytes": len(merged)}, {"ETag": tag})
 
     def _wait(self, rel: str, query: dict):
         """変わるまで待つ。**相手の更新に反応するための口。**
