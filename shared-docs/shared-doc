@@ -33,8 +33,13 @@ CLIENT = os.environ.get("SHARED_DOCS_CLIENT") or socket.gethostname()
 def request(method: str, path: str, data: bytes | None = None,
             headers: dict | None = None, timeout: int = 30):
     url = DEFAULT_URL.rstrip("/") + path
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers=headers or {})
+    # **名乗りは全リクエストに載せる。** サーバーはこれを `.meta` の `by` に書き、
+    # 監視は「自分の書き込みでは鳴らない」判定にそれを使う。
+    # 載せていなかったため `by` は常に `unknown` で、**自分の書き込みで鳴っていた**
+    # （2026-08-08）。書く経路だけに足すと、次に増えた経路でまた抜ける。
+    hdrs = {"X-Client": CLIENT}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as res:
             return res.status, dict(res.headers), res.read()
@@ -140,6 +145,26 @@ def cmd_append(args) -> int:
     return 0
 
 
+def cmd_prepend(args) -> int:
+    """見出しの直後に足す。ログは新しいものが上なので、こちらが既定の書き方。"""
+    data = open(args.file, "rb").read() if args.file else sys.stdin.buffer.read()
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    q = urllib.parse.urlencode({"after": args.after})
+    code, _, body = request("POST", f"/docs/{quote(args.path)}/prepend?{q}", data,
+                            {"Content-Type": "text/markdown; charset=utf-8"})
+    if code != 200:
+        print(body.decode()[:300], file=sys.stderr)
+        return 1
+    res = json.loads(body)
+    print(f"先頭に足しました: {res['path']} (+{res.get('prepended', len(data))}B, "
+          f"etag {res['etag']})")
+    read = load_state()
+    read[args.path.strip("/")] = res["etag"]
+    save_state(read)
+    return 0
+
+
 def cmd_wait(args) -> int:
     read = load_state()
     known = args.etag or read.get(args.path.strip("/"), "")
@@ -204,6 +229,11 @@ def main() -> int:
     p = sub.add_parser("append", help="末尾に足す")
     p.add_argument("path")
     p.add_argument("file", nargs="?")
+    p = sub.add_parser("prepend", help="見出しの直後に足す（ログはこちら）")
+    p.add_argument("path")
+    p.add_argument("file", nargs="?")
+    p.add_argument("--after", default="## ログ",
+                   help="この見出しの直後に入れる（既定: ## ログ）")
     p = sub.add_parser("wait", help="変わるまで待つ")
     p.add_argument("path")
     p.add_argument("--timeout", type=int, default=30)
@@ -215,6 +245,7 @@ def main() -> int:
     args = ap.parse_args()
     return {
         "list": cmd_list, "get": cmd_get, "put": cmd_put, "append": cmd_append,
+        "prepend": cmd_prepend,
         "wait": cmd_wait, "unread": cmd_unread, "seen": cmd_seen,
     }[args.cmd](args)
 
