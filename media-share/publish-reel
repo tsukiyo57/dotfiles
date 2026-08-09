@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# 仕上がりの動画とカット表を、**名前を揃えて**公開する。
+#
+#     publish-reel <reel.mp4> [公開名.mp4]
+#
+# **手で cp すると名前が食い違う。** 内部の版番号（reel_v5.mp4）と公開名
+# （napepro_reel_15s_v3.mp4）が別々に進み、**同じものを別の名前で記録する**
+# ことになった（2026-08-09、協働相手（Mac）が「v3 を測った」、こちらが
+# 「v5 を直した」と書いていた）。**測った版がどれか後から辿れない。**
+#
+# カット表の `video` は公開名にし、`built_as` に内部名を残す。両方あれば、
+# どちらの名前で聞かれても辿れる。
+set -euo pipefail
+
+SRC="${1:?usage: publish-reel <reel.mp4> [公開名.mp4]}"
+[ -f "$SRC" ] || { echo "ファイルがありません: $SRC" >&2; exit 1; }
+BASE="$(basename "$SRC")"
+PUB="${2:-$BASE}"
+
+CUTS="${SRC%.*}.cuts.json"
+publish-media "$SRC" >/dev/null
+DEST="${MEDIA_SHARE_ROOT:-$HOME/media-share}/published"
+
+# 公開名を指定されたら付け替える（publish-media は元の名前で置く）
+if [ "$PUB" != "$BASE" ]; then
+  mv -f "$DEST/$BASE" "$DEST/$PUB"
+fi
+
+if [ -f "$CUTS" ]; then
+  tmp="$DEST/.${PUB%.*}.$$.part.json"
+  trap 'rm -f "$tmp"' EXIT
+  python3 - "$CUTS" "$PUB" "$BASE" "$tmp" <<'PY'
+import json, sys
+src, pub, built, out = sys.argv[1:5]
+d = json.load(open(src))
+d["video"] = pub          # 公開名。こちらで呼ぶときの名前
+d["built_as"] = built     # 内部名。作った側のログに出る名前
+json.dump(d, open(out, "w"), ensure_ascii=False, indent=1)
+PY
+  mv -f "$tmp" "$DEST/${PUB%.*}.cuts.json"
+  trap - EXIT
+  echo "  カット表: ${PUB%.*}.cuts.json（video=$PUB / built_as=$BASE）"
+fi
+
+HOST="$(tailscale status --json 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || echo localhost)"
+python3 - "$HOST" "$PUB" <<'PY'
+import sys, urllib.parse
+print(f"https://{sys.argv[1]}:8443/published/{urllib.parse.quote(sys.argv[2])}")
+PY
