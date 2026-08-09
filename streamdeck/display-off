@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# 「今すぐディスプレイオフ」を Stream Deck のキーから叩く。
+#
+#   display-off        消す
+#   display-off on     戻す
+#   display-off state  いまの状態を出す（IDLE / OFF）
+#
+# 実体は GNOME 拡張 display-off@local。トップバーのメニューと同じ経路
+# （_requestOff）を DBus 越しに呼ぶだけで、ここでは何も判断しない。
+#
+# **xset を直接撃つ方式は採らない。** 拡張は 1 秒周期の見張りで DPMS の実状態
+# を観測して外部からのオフに追随するが、消えてすぐ復帰すると観測に間に合わず
+# OFF に入れない。そうなると復帰時に _requestOn が走らないので、Stream Deck が
+# 明るさ 0 のまま取り残される（2026-08-09 に踏んだ）。状態遷移の入口は拡張の
+# 状態機械に一本化する。
+#
+# 拡張が居ない・DBus が返らないときは、半端に画面だけ消さずに何もせず終わる。
+#
+# 関連: Obsidian/Knowledge/display-off-extension.md
+
+set -uo pipefail
+
+DEST=org.gnome.Shell
+OBJ=/org/gnome/Shell/Extensions/DisplayOff
+IFACE=org.gnome.Shell.Extensions.DisplayOff
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/display-off.log"
+
+# Run Command は sh -c で走るので、セッションバスの在り処を明示しておく。
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+
+log() {
+	mkdir -p "$(dirname "$LOG")"
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"
+}
+
+call() {
+	gdbus call --session --dest "$DEST" --object-path "$OBJ" \
+		--method "$IFACE.$1" 2>&1
+}
+
+case "${1:-off}" in
+off) method=Off ;;
+on) method=On ;;
+state)
+	gdbus call --session --dest "$DEST" --object-path "$OBJ" \
+		--method org.freedesktop.DBus.Properties.Get "$IFACE" State
+	exit $?
+	;;
+*)
+	echo "使い方: display-off [off|on|state]" >&2
+	exit 2
+	;;
+esac
+
+if out=$(call "$method"); then
+	log "$method 成功"
+else
+	# 拡張が読み込まれていない（コードを変えた後にシェルを再起動していない等）。
+	# ここで xset に落とすと画面だけ消えて戻せなくなるので、落とさない。
+	log "$method 失敗（拡張に届かず）: $out"
+	exit 1
+fi
