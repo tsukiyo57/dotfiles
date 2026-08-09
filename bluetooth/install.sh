@@ -3,6 +3,7 @@
 #   - ~/.local/bin/bt-c50i-reconnect  : 切断→再接続本体(bluetoothctl)
 #   - ~/.local/bin/bt-c50i-tray       : yad で AppIndicator を出すランナー
 #   - ~/.config/systemd/user/bt-c50i-tray.service : ログイン時に自動起動
+#   - ~/.config/opendeck/images/deck-icons/bt-reconnect.svg : Stream Deck のキーアイコン
 #
 # 依存: yad, GNOME + Ubuntu AppIndicators 拡張(Ubuntu 標準で有効)
 # 対象デバイス: MAC 34:09:C9:EF:3B:7C (soundcore C50i)
@@ -23,6 +24,11 @@ cp "$DOTFILES_DIR/bt-c50i-tray"      "$HOME/.local/bin/bt-c50i-tray"
 chmod +x "$HOME/.local/bin/bt-c50i-reconnect" "$HOME/.local/bin/bt-c50i-tray"
 
 cp "$DOTFILES_DIR/bt-c50i-tray.service" "$HOME/.config/systemd/user/bt-c50i-tray.service"
+
+# Stream Deck のキーアイコン。プロファイルへの結線(media の Keypad.1.0 を Run Command に
+# して bt-c50i-reconnect を叩く)は OpenDeck 側の設定なのでここでは触らず、ファイルを置くだけ。
+mkdir -p "$HOME/.config/opendeck/images/deck-icons"
+cp "$DOTFILES_DIR/bt-reconnect.svg" "$HOME/.config/opendeck/images/deck-icons/bt-reconnect.svg"
 
 systemctl --user daemon-reload
 systemctl --user enable --now bt-c50i-tray.service
