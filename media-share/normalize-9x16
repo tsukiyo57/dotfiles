@@ -37,9 +37,23 @@ fi
 SRC=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
         -of csv=p=0:s=x "$IN")
 
+# **最終名に直接書かない。** 書き込み中を読まれると途中のものを掴まれる。
+# `ffmpeg -y` は既にある実体を切り詰めて書き直すので、その実体をハードリンクで
+# 公開していると**公開物まで途中の状態になる**（2026-08-09 に実際に起きた）。
+# 同じディレクトリの隠し名で作ってから rename する（rename は原子的）。
+# **拡張子は最後に残す。** `xxx.mp4.part` にすると ffmpeg が出力形式を
+# 決められず落ちる（`Unable to choose an output format`）。
+# build_reel.py の part_of() に同じ注意を書いてあったのに、ここで踏んだ。
+_b="$(basename "$OUT")"; _stem="${_b%.*}"; _ext="${_b##*.}"
+TMP="$(dirname "$OUT")/.${_stem}.$$.part.${_ext}"
+trap 'rm -f "$TMP"' EXIT
+
 if [ "$SRC" = "${W}x${H}" ]; then
   echo "既に ${W}x${H}: $IN"
-  [ "$IN" != "$OUT" ] && cp -f "$IN" "$OUT"
+  if [ "$IN" != "$OUT" ]; then
+    cp -f "$IN" "$TMP"
+    mv -f "$TMP" "$OUT"
+  fi
   echo "$OUT"
   exit 0
 fi
@@ -49,6 +63,7 @@ ffmpeg -y -v error -i "$IN" \
   -vf "scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}" \
   -c:v h264_nvenc -preset p5 -b:v "$BITRATE" -pix_fmt yuv420p \
   -c:a copy -movflags +faststart \
-  "$OUT"
+  "$TMP"
+mv -f "$TMP" "$OUT"
 
 echo "$SRC → $(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$OUT")  $OUT"

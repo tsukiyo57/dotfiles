@@ -32,7 +32,20 @@ for f in "$@"; do
   if [ -e "$DEST/$base" ] && ! cmp -s "$f" "$DEST/$base"; then
     base="$(date +%Y%m%d-%H%M%S)-$base"
   fi
-  ln -f "$f" "$DEST/$base" 2>/dev/null || cp -f "$f" "$DEST/$base"
+  # **ハードリンクにしない。** リンクは元と同じ実体を指すので、あとから元を
+  # 書き直すと**公開したものも変わる**（`ffmpeg -y` は同じ実体を切り詰めて
+  # 書き直す）。実際、再生成の途中経過が公開 URL 越しに見えていた
+  # （2026-08-09、協働相手（Mac）が同じ名前で 6.43MB → 7.30MB を観測）。
+  #
+  # **最終名に直接書かない。** 書き込み中を読まれると、途中のものを完成品として
+  # 掴まれる。隠し名で作ってから rename する（同じディレクトリなので原子的）。
+  # 拡張子は最後に残す（ffmpeg が扱う場所でなくても形式を揃えておく）
+  _stem="${base%.*}"; _ext="${base##*.}"
+  tmp="$DEST/.${_stem}.$$.part.${_ext}"
+  trap 'rm -f "$tmp"' EXIT
+  cp -f "$f" "$tmp"
+  mv -f "$tmp" "$DEST/$base"
+  trap - EXIT
   python3 - "$HOST" "$PORT" "$base" <<'PY'
 import sys, urllib.parse
 host, port, name = sys.argv[1:4]
