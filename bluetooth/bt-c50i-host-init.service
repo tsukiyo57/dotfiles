@@ -1,0 +1,12 @@
+[Unit]
+Description=soundcore C50i をホスト起点で張り直す常駐
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/bt-c50i-host-init
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

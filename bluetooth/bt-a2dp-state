@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# C50i の A2DP トランスポートの現状を人間が読める形で出す。root 不要。
+MAC=${1:-34:09:C9:EF:3B:7C}
+DEV="dev_$(echo "$MAC" | tr ':' '_')"
+echo "== $(date '+%F %T')  $MAC"
+found=0
+for p in $(busctl --system tree org.bluez 2>/dev/null | grep -oE "/org/bluez/hci0/$DEV[^ ]*" | grep -E '/fd[0-9]+$'); do
+  found=1
+  case "$p" in
+    */sep[0-9]*/fd*) role="ホスト主導（remote SEP 解決済み: $(basename "$(dirname "$p")")）" ;;
+    *)               role="★ デバイス主導（remote SEP 未解決 = acceptor 経路）" ;;
+  esac
+  get(){ busctl --system get-property org.bluez "$p" org.bluez.MediaTransport1 "$1" 2>/dev/null | cut -d' ' -f2-; }
+  cfg=$(busctl --system get-property org.bluez "$p" org.bluez.MediaTransport1 Configuration 2>/dev/null | sed 's/^ay [0-9]* //')
+  echo "  path      : $p"
+  echo "  経路      : $role"
+  echo "  UUID      : $(get UUID)   Codec: $(get Codec)   State: $(get State)   Volume: $(get Volume)"
+  echo "  Config raw: $cfg"
+  set -- $cfg
+  if [ "$(get Codec)" = "0" ] && [ $# -ge 4 ]; then
+    b0=$1; b1=$2; minbp=$3; maxbp=$4
+    freq=$(( b0 >> 4 )); ch=$(( b0 & 15 )); blk=$(( b1 >> 4 )); sub=$(( (b1 >> 2) & 3 )); alloc=$(( b1 & 3 ))
+    case $freq in 8) f=16000;; 4) f=32000;; 2) f=44100;; 1) f=48000;; *) f="?($freq)";; esac
+    case $ch in 8) c="Mono";; 4) c="Dual Channel";; 2) c="Stereo";; 1) c="Joint Stereo";; *) c="?($ch)";; esac
+    case $blk in 8) bl=4;; 4) bl=8;; 2) bl=12;; 1) bl=16;; *) bl="?($blk)";; esac
+    case $sub in 2) sb=4;; 1) sb=8;; *) sb="?($sub)";; esac
+    case $alloc in 2) al=SNR;; 1) al=Loudness;; *) al="?($alloc)";; esac
+    echo "  SBC       : ${f}Hz / $c / blocks=$bl / subbands=$sb / alloc=$al / bitpool ${minbp}-${maxbp}"
+    [ "$c" = "Mono" ] && echo "  >>> Mono。これが「こもる」の正体"
+    [ "$maxbp" -lt 30 ] 2>/dev/null && echo "  >>> bitpool が低い（${maxbp}）。これが「こもる」の正体"
+  fi
+done
+[ $found -eq 0 ] && echo "  トランスポート無し（未接続、または再生していない）"
+echo "-- PipeWire 側 --"
+wpctl status 2>/dev/null | grep -i 'C50i'
+pw-dump 2>/dev/null | python3 -c '
+import sys,json
+try: d=json.load(sys.stdin)
+except Exception: sys.exit()
+for o in d:
+    inf=o.get("info") or {}
+    props=inf.get("props") or {}
+    n=props.get("node.name","")
+    if "34_09_C9_EF_3B_7C" in n or props.get("api.bluez5.address")=="34:09:C9:EF:3B:7C":
+        keys=["node.name","api.bluez5.codec","api.bluez5.profile","api.bluez5.transport","audio.channels","audio.rate","audio.position","device.profile.name","node.latency"]
+        out={k:props[k] for k in keys if k in props}
+        if out: print("  ",out)
+        for pr in (inf.get("params") or {}).get("Format",[]) or []:
+            print("   Format:",{k:pr.get(k) for k in ("rate","channels","format") if k in pr})
+'

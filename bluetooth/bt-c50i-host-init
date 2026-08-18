@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# soundcore C50i が「イヤホン側から」繋がってきた接続を、ホスト起点で張り直す。
+#
+# なぜ: A2DP はどちらが先にストリームを構成するかで音質が変わる。イヤホン側が
+#       構成すると BlueZ 5.72 は remote SEP を解決しないまま受け（トランスポートの
+#       パスに sepN が付かない）、音が途切れる・こもる。ホスト側から繋ぐと BlueZ が
+#       先に AVDTP Discover を回すので必ず正常に構成される。
+#       手で再接続ボタンを押していたのはこの張り直しなので、それを機械化する。
+#
+# 印: bt-c50i-reconnect が書く stamp を見て、直前の接続が自分（または人がボタンを
+#     押した結果）かどうかを判定する。抑制は発火側ではなく入力側に置く。自分が起こした
+#     接続イベントを読まないので、撃ち返しの連鎖にならない。
+#     設計の根拠は Obsidian/Mistakes/watchdog-suppression-belongs-on-input-side.md
+set -u
+
+MAC="${BT_MAC:-34:09:C9:EF:3B:7C}"
+DEV="/org/bluez/hci0/dev_$(echo "$MAC" | tr ':' '_')"
+STAMP="${XDG_CACHE_HOME:-$HOME/.cache}/bt-c50i-reconnect.stamp"
+RECONNECT="${BT_RECONNECT:-$HOME/.local/bin/bt-c50i-reconnect}"
+
+MASK="${BT_MASK:-90}"           # 自分/ボタン起点とみなす猶予（秒）
+SETTLE="${BT_HOSTINIT_SETTLE:-3}"  # 接続確立を待ってから撃つ
+LIMIT_N="${BT_LIMIT_N:-4}"      # 暴走の最終防衛: 30 分に 4 回を超えたら休む
+LIMIT_W="${BT_LIMIT_W:-1800}"
+
+log() { echo "$(date '+%F %T') $*"; }
+
+connected() {
+  [[ "$(busctl --system get-property org.bluez "$DEV" org.bluez.Device1 Connected 2>/dev/null)" == "b true" ]]
+}
+
+stamp_age() {
+  [[ -f "$STAMP" ]] || { echo 999999; return; }
+  echo $(( $(date +%s) - $(cat "$STAMP" 2>/dev/null || echo 0) ))
+}
+
+acts=()
+rate_limited() {
+  local now cutoff keep=()
+  now=$(date +%s); cutoff=$(( now - LIMIT_W ))
+  for a in ${acts[@]+"${acts[@]}"}; do [[ $a -gt $cutoff ]] && keep+=("$a"); done
+  acts=(${keep[@]+"${keep[@]}"})
+  [[ ${#acts[@]} -ge $LIMIT_N ]]
+}
+
+prev=1; connected && prev=0
+log "起動。現在の接続状態: $([[ $prev -eq 0 ]] && echo 接続中 || echo 未接続)"
+
+while :; do
+  sleep 1
+  if connected; then cur=0; else cur=1; fi
+  if [[ $cur -eq 0 && $prev -eq 1 ]]; then
+    age=$(stamp_age)
+    if [[ $age -lt $MASK ]]; then
+      log "接続を検知（${age}s 前にホストから接続操作あり）→ ホスト起点なので何もしない"
+    elif rate_limited; then
+      log "接続を検知したが、${LIMIT_W}s 内に ${#acts[@]} 回撃っている → 休止"
+    else
+      log "接続を検知（直近のホスト操作は ${age}s 前）→ イヤホン主導と判断、${SETTLE}s 後にホストから張り直す"
+      sleep "$SETTLE"
+      acts+=("$(date +%s)")
+      if BT_QUIET=1 "$RECONNECT" "$MAC" 2>&1 | sed 's/^/    /'; then
+        log "張り直し 成功"
+      else
+        log "張り直し 失敗"
+      fi
+    fi
+  fi
+  prev=$cur
+done

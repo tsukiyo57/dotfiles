@@ -1,14 +1,31 @@
 #!/usr/bin/env bash
 # soundcore C50i を一度切断してから再接続する。
 # 未接続のときは connect のみ実行。
+# A2DP サインクプロファイルが確立されるまで待つので、1 回で完了する。
 set -u
 
-MAC="34:09:C9:EF:3B:7C"
-NAME="soundcore C50i"
+# 第 1 引数で対象デバイスを指定できる。省略時は C50i。
+# トレイ（bt-c50i-tray）は引数なしで呼ぶので従来どおり動く。
+MAC="${1:-34:09:C9:EF:3B:7C}"
+NAME="$(bluetoothctl info "$MAC" 2>/dev/null | sed -n 's/^[[:space:]]*Name: //p' | head -1)"
+[[ -z "$NAME" ]] && NAME="$MAC"
 
+# 切断後にすぐ connect すると弾かれる。イヤホン側が待機状態に戻る猶予が要る。
+# 手動操作だと人間の操作間隔がこの猶予になっていた。
+SETTLE="${BT_SETTLE:-3}"
+# connect は 1 回では通らないことがあるので取りこぼしを拾う。
+RETRIES="${BT_RETRIES:-3}"
+
+# 自分が起こした接続を、常駐（bt-c50i-host-init）が自分の仕業と見分けるための印。
+# これが無いと、常駐が自分の再接続を「イヤホン主導」と誤認して撃ち返す。
+STAMP="${XDG_CACHE_HOME:-$HOME/.cache}/bt-c50i-reconnect.stamp"
+stamp() { mkdir -p "$(dirname "$STAMP")"; date +%s > "$STAMP"; }
+stamp
+
+# BT_QUIET=1 でデスクトップ通知を止める（常駐から呼ぶとき用）。ログには残す。
 notify() {
-  if command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "C50i" -i audio-headset "$NAME" "$1"
+  if [[ "${BT_QUIET:-0}" != "1" ]] && command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "$NAME" -i audio-headset "$NAME" "$1"
   fi
   echo "$1"
 }
@@ -16,6 +33,34 @@ notify() {
 is_connected() {
   bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"
 }
+
+# A2DP サインクプロファイルが確立されているか確認
+is_audio_ready() {
+  local sink_id
+  sink_id="$(wpctl status 2>/dev/null | grep "soundcore" | grep '\*' | awk '{print $3}' | tr -d '.' | head -1)"
+  [[ -z "$sink_id" ]] && return 1
+  wpctl inspect "$sink_id" 2>/dev/null | grep -q "api.bluez5.profile = \"a2dp-sink\""
+}
+
+# ACL を落とさずオーディオのプロファイルだけ張り直すための材料。
+# 全体を切ると、こちらから切った直後はイヤホンがページに応答できる状態に戻っておらず、
+# 1 回目の connect が br-connection-page-timeout で落ちて 30 秒持っていかれる（2026-08-18 実測）。
+# プロファイル単位ならリンクが残るのでページのやり直しが要らない。実測 0.5 秒。
+A2DP_SINK_UUID="${BT_A2DP_UUID:-0000110b-0000-1000-8000-00805f9b34fb}"
+# 切断の直後に繋ぎ直すと br-connection-busy に入り、そこから bluetoothd が全接続要求を
+# 即座に弾く状態のまま戻らなくなる（アダプタの power off/on でも戻らない。復旧は
+# bluetoothd の再起動だけ）。2 秒空けると通る（2026-08-18 に 4/4 成功、2.6〜2.8 秒）。
+FAST_SETTLE="${BT_FAST_SETTLE:-2}"
+# 弾かれたときは連打しない。間を空けて 1 回だけ試し、駄目なら従来経路に落とす。
+FAST_BUSY_WAIT="${BT_FAST_BUSY_WAIT:-8}"
+DEVPATH="/org/bluez/hci0/dev_$(echo "$MAC" | tr ':' '_')"
+
+transport_path() {
+  busctl --system tree org.bluez 2>/dev/null \
+    | grep -oE "$DEVPATH[^ ]*" | grep -E '/fd[0-9]+$' | head -1
+}
+transport_gone() { [[ -z "$(transport_path)" ]]; }
+transport_up()   { [[ -n "$(transport_path)" ]]; }
 
 wait_until() {
   local pred="$1" timeout="${2:-8}" i=0
@@ -27,21 +72,76 @@ wait_until() {
   return 1
 }
 
-# アダプタがOFFなら起こしておく
+# 高速経路。成功したら 0、駄目なら 1 を返して従来の全体切断に落とす。
+connect_profile() {
+  busctl --system call org.bluez "$DEVPATH" org.bluez.Device1 \
+    ConnectProfile s "$A2DP_SINK_UUID" >/dev/null 2>&1
+}
+
+fast_reconnect() {
+  busctl --system call org.bluez "$DEVPATH" org.bluez.Device1 \
+    DisconnectProfile s "$A2DP_SINK_UUID" >/dev/null 2>&1 || return 1
+  wait_until 'transport_gone' 5 || return 1
+  sleep "$FAST_SETTLE"
+  if ! connect_profile; then
+    echo "プロファイル接続が弾かれた。${FAST_BUSY_WAIT}s 空けて 1 回だけ試す" >&2
+    sleep "$FAST_BUSY_WAIT"
+    connect_profile || return 1
+  fi
+  wait_until 'transport_up' 10 || return 1
+  # ホスト主導で構成できたかを確認する。パスに sepN が付いていなければ相手が構成した
+  # まま（acceptor 経路）なので、直っていない。失敗扱いにして従来経路へ落とす。
+  [[ "$(transport_path)" == */sep*/fd* ]] || return 1
+  wait_until 'is_audio_ready' 10 || return 1
+  return 0
+}
+
+# アダプタが OFF なら起こしておく
 bluetoothctl power on >/dev/null 2>&1 || true
+
+# 既定は無効。リンクが温まっている状態では 2.6 秒で通る（5/5）が、**ケースから出した直後の
+# 冷えた状態では C50i がリンクごと落とす。** 2026-08-18 15:04 の実測:
+#   15:04:51 イヤホン主導で接続（acceptor 経路 fd11）
+#   15:04:52 常駐が張り直しを開始（プロファイルを切って 2 秒後に繋ぎ直す）
+#   15:04:57 avctp_connect_cb() connect: Connection reset by peer (104)
+#            avdtp.c:handle_unanswered_req() No reply to Start request
+#   15:04:58 トランスポート消滅、以後 未接続
+# 常駐が撃つのは必ずこの冷えた場面なので、高速経路は既定で通さない。
+# 温まっている状態で手早く張り直したいときだけ BT_FAST=1 を渡す。
+if is_connected && [[ "${BT_FAST:-0}" == "1" ]]; then
+  if fast_reconnect; then
+    stamp
+    notify "接続完了（オーディオのみ張り直し）"
+    exit 0
+  fi
+  echo "高速経路が駄目だったので全体を切って繋ぎ直す" >&2
+fi
 
 if is_connected; then
   notify "切断中…"
   bluetoothctl disconnect "$MAC" >/dev/null 2>&1 || true
   wait_until '! is_connected' 6 || true
-  sleep 1
+  sleep "$SETTLE"
 fi
 
 notify "再接続中…"
-if bluetoothctl connect "$MAC" >/dev/null 2>&1 && wait_until 'is_connected' 12; then
-  notify "接続完了"
-  exit 0
-else
-  notify "接続失敗（電源・距離を確認）"
-  exit 1
-fi
+for attempt in $(seq 1 "$RETRIES"); do
+  out="$(bluetoothctl connect "$MAC" 2>&1 | tr -d '\r' | tail -1)"
+  if wait_until 'is_audio_ready' 20; then
+    stamp
+    notify "接続完了"
+    exit 0
+  fi
+  # 失敗理由を握り潰さない。watchdog から呼ばれたときログに残る。
+  echo "connect 試行 ${attempt}/${RETRIES} 失敗: ${out}" >&2
+  # busy は「まだ前の処理が終わっていない」なので、詰めて撃つと固着を深める。
+  if [[ "$out" == *busy* ]]; then
+    (( attempt < RETRIES )) && sleep "$FAST_BUSY_WAIT"
+  else
+    (( attempt < RETRIES )) && sleep "$SETTLE"
+  fi
+done
+
+stamp
+notify "接続失敗（電源・距離を確認）"
+exit 1
